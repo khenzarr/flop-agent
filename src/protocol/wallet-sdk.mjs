@@ -308,7 +308,7 @@ export class WalletSdkAdapter {
           const info = await waitRead(view.at.query.system.account(agentAddress));
           const frozen = BigInt(info.data.frozen?.toString() ?? '0'); const reserve = BigInt(view.at.consts.balances.existentialDeposit.toString());
           const spendable = BigInt(info.data.free.toString()) - (frozen > reserve ? frozen : reserve);
-          if (spendable < BigInt(value.escrow) + fee) throw fail('WALLET_BALANCE_INSUFFICIENT');
+          if (spendable < BigInt(value.escrow) + fee) throw Object.assign(fail('WALLET_BALANCE_INSUFFICIENT'), { requiredRaw: (BigInt(value.escrow) + fee).toString(), spendableRaw: spendable.toString() });
           intent = { ...value, preparedBlock: view.block.toString(), endpoint: draft.endpoint, accountNonce };
           plan = { channelId: value.channelId, nonce: value.nonce, callHex: tx.method.toHex(), escrowRaw: value.escrow,
             feeEstimateRaw: fee.toString(), feeAllowanceRaw: draft.maxFeeRaw, agentAddress, miner, endpoint: draft.endpoint,

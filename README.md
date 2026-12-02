@@ -6,11 +6,11 @@ A standalone Windows agent that discovers serving miners, runs test tasks and re
 
 ![FLOP Agent workflow: discover, verify, price, run and record](docs/images/workflow.svg)
 
-> Current scope: Windows PowerShell 5.1/7, Node.js 22+, SDK 0.14.1. This repository passed 90 tests and live read-only discovery. A paid acceptance cycle from this standalone repository has not yet been verified.
+> Current scope: Windows PowerShell 5.1/7, Node.js 22+, SDK 0.14.1. This repository passed 120 tests and live read-only discovery. A paid acceptance cycle from this standalone repository has not yet been verified.
 
 ## What it does
 
-- Finds miner/model/endpoint candidates automatically.
+- Compares verified payment amounts across the configured candidate pool, then checks the cheapest ready endpoints first.
 - Checks signed offer terms, registered model identity, endpoint proof and active capacity.
 - Pays **110% of the larger of the verified offer minimum and chain force-open minimum**, rounded up in raw units.
 - Runs one job at a time with automatic wallet signing.
@@ -104,7 +104,7 @@ A network error means the RPC could not be verified; it is not evidence that pay
 .\Start-Agent.ps1 -Mode dry-run -Once
 ~~~
 
-This finds and verifies a miner, generates a task and displays escrow. It does **not** sign or open escrow.
+This compares verified prices, checks the cheapest suitable miner, generates a task and displays escrow. The default round covers up to 100 directory candidates; selection metadata reports the actual pool and quote counts. Model preference breaks equal-price ties. Chain fees are additional; this minimizes the compared escrow, not a guaranteed global network cost. It does **not** sign or open escrow.
 
 For example, a verified minimum of 7.5 test FLOP produces an 8.25 test FLOP escrow. The minimum depends on the selected miner and chain state; this is not a fixed price.
 
@@ -115,6 +115,37 @@ To inspect a candidate without generating a task:
 ~~~
 
 Discovery can POST an unfunded random challenge to /session/info-proof. That is a proof request, not a paid compute session.
+
+## Automatic balance refill
+
+Automatic faucet refill is enabled in config.json. It runs only after unsigned preparation establishes that the wallet lacks the exact escrow plus estimated chain fee; frozen funds and the account reserve are already excluded.
+
+The agent checks the official faucet identity and live limits, then signs the supported agent claim locally. It persists the nonce and exact signature before transmission. An unknown or pending reply is checked using the same request identity; it never allocates a fresh claim just because a response was lost.
+
+On 2 December 2026 the official agent lane reported a 1 test FLOP first grant, 10 FLOP refills, a 10 FLOP rolling-24-hour account cap, a 24-hour cooldown, and a previous-inference-spend requirement. These are service rules, not an application spending cap. Live limits and server Retry-After/next-eligible hints take priority.
+
+Acceptance alone is not a confirmed grant. The engine reads finalized spendable balance again and, when sufficient, reselects fresh miner terms before signing a purchase. If the faucet cannot fund the job yet, the engine pauses without repeatedly scanning miners or creating funding requests. Stop remains available.
+
+An initial human check or a server response requiring operator action is not bypassed. Such responses are surfaced and pause automatic requests for at least the service cooldown. A faucet cannot continuously subsidize purchases faster than its own refill allowance.
+
+| Configuration | Default |
+| --- | --- |
+| faucet.enabled | true |
+| faucet.endpoint | https://faucet.flop.network |
+| faucet.minCheckIntervalSeconds | 300 |
+| faucet.timeoutMs | 30000 |
+
+The check interval is a minimum backoff; longer server cooldowns are honored. Set faucet.enabled to false to disable automatic claims. Dry-run, discover, doctor, status and read-only reconciliation never claim funds. Faucet request state is private under ignored .local/faucet-state.json.
+
+~~~mermaid
+flowchart LR
+    A[Compare verified prices] --> B{Enough balance?}
+    B -->|Yes| C[Run one session]
+    B -->|No| D[Check faucet eligibility]
+    D --> E[Claim or wait]
+    E --> F[Read finalized balance]
+    F --> A
+~~~
 
 ## Step 7 — Run one paid job
 
@@ -134,6 +165,8 @@ The agent saves private recovery intent and journals each write before submissio
 | --- | --- |
 | COMPLETE with FINALIZED_EXACT | Inference/payment completed and exact finalized payment evidence was matched. |
 | Correct output | The model matched the expected answer/format, independently of payment finality. |
+| WAITING_FUNDS | Unsigned preparation needs more balance; queued work remains retryable. |
+| RESELECT | Unsigned terms changed; the task remains available for fresh selection. |
 | FAILED_NO_SEND | No chain submission or paid miner POST was journaled. |
 | UNKNOWN | Submission may have happened. The original request is retained and not automatically replayed. |
 | REFUNDED | Read-only reconciliation matched exact finalized refund evidence. |
@@ -156,6 +189,8 @@ Keep PowerShell running. It selects miners, generates tasks and processes jobs s
 | Concurrency | One serial wallet job |
 | Delay after a round | 15 seconds |
 | Retry delay when no suitable candidate is ready | 30 seconds |
+| Funding wait | Server eligibility / cooldown; at least the configured faucet backoff |
+| Miner selection | Lowest verified escrow across the configured pool (up to 100 candidates) |
 | Channel request | 1,200 seconds |
 | Output assessment | Exact answer/format, separate from settlement |
 | Airdrop accounting | Not estimated; eligibility stays UNVERIFIED |
@@ -241,14 +276,15 @@ Ignored .local/runs contains tasks, answers, private recovery session keys, veri
 
 A wallet process lock prevents concurrent engines. Ordinary dead-process locks auto-recover; interrupted work is quarantined without replay. Windows sharing retries replace only the same saved bytes, not business requests.
 
-## Airdrop scope
+## Airdrop and voucher scope
 
-Checked 2 December 2026: official pages still describe an **unscored opening**. Agent allocation is described as compute purchased in settled sessions, not raw request count. Manufactured activity may be excluded.
+Checked 2 December 2026: the official faucet's live rewardGuidance says Agent vouchers apply to settled inference payments from block **448897** onward; earlier payments do not earn vouchers. Holding Testnet FLOP creates no reward. Future Mainnet rewards require separate terms.
 
-Random benchmarks do not establish useful independent demand or airdrop eligibility. This project reports UNVERIFIED eligibility and estimates no rewards/vouchers.
+Older overview pages still describe an unscored opening and can lag the faucet's campaign guidance. This project does not calculate eligibility or rewards; it retains payment evidence and reports eligibility as UNVERIFIED. Random benchmarks alone do not establish useful independent demand or a future Mainnet allocation.
 
+- [Live faucet limits and reward guidance](https://faucet.flop.network/limits)
 - [Official airdrop terms](https://flop.finance/airdrop/)
-- [Official Testnet status](https://flop.finance/testnet/)
+- [Official Testnet overview](https://flop.finance/testnet/)
 - [Named-miner guide](https://docs.flop.network/docs/send-to-specific-miner)
 - [SDK 0.14.1 release](https://github.com/flop-labs/network/releases/tag/sdk%2Fv0.14.1)
 
@@ -258,6 +294,6 @@ Random benchmarks do not establish useful independent demand or airdrop eligibil
 pnpm test
 ~~~
 
-The 90-test suite covers synthetic wallet import, exact signatures, real SDK protocol composition, endpoint proof binding, unknown outcomes, Windows atomic persistence, process locks and pricing. Live read-only discovery and the PowerShell dry-run path passed.
+The 120-test suite covers synthetic wallet import, exact signatures, real SDK protocol composition, endpoint proof binding, unknown outcomes, Windows atomic persistence, process locks and pricing. Live read-only price comparison and the PowerShell dry-run path passed. New faucet request behavior is tested against synthetic responses, including the real SDK with mocked HTTP; no live faucet claim was sent during feature validation.
 
 **No paid acceptance cycle has been verified from this standalone repository.** Previous manual BLACKBOX success is not acceptance evidence for this automation.

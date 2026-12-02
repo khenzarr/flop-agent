@@ -13,10 +13,16 @@
   "channelDurationSeconds": 1200,
   "intervalSeconds": 15,
   "retrySeconds": 30,
-  "discoveryCandidatesPerRound": 8,
+  "discoveryCandidatesPerRound": 100,
   "excludedMiners": [],
   "tasks": {
     "mode": "random-benchmark",
     "queueFile": null
+  },
+  "faucet": {
+    "enabled": true,
+    "endpoint": "https://faucet.flop.network",
+    "minCheckIntervalSeconds": 300,
+    "timeoutMs": 30000
   }
 }

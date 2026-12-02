@@ -119,7 +119,21 @@ Model yanıtının doğruluğu ile ödemenin kesinleşmesi ayrı değerlendirili
 - .local klasörünü ve cüzdan/kimlik yedeklerini GitHub'a veya sohbete yükleme.
 - Betik engelleniyorsa yalnızca ilgili PowerShell süreci için execution-policy geçersiz kılma kullan; makine genelinde ayarı değiştirme.
 - LOCK_NEEDS_INSPECTION görülürse işlem/guard durumunu incelemeden kilit dosyalarını silme.
-- Rastgele görevler test amaçlıdır. Resmî airdrop ölçütü ham istek sayısı değil, kesinleşmiş compute alımıdır; sayfa hâlâ puanlamasız açılışı gösteriyor. Kazanç garanti edilmez.
-- Yeni repo için 89 test ve canlı harcamasız keşif geçti. Bu bağımsız projeyle ücretli uçtan uca kabul henüz doğrulanmadı.
+- Rastgele görevler test amaçlıdır. Resmî airdrop ölçütü ham istek sayısı değil, kesinleşmiş compute alımıdır; canlı faucet yönlendirmesi voucher kampanyasının 448897. blokta başladığını belirtiyor. Gelecekteki Mainnet ödülleri ayrı koşullara bağlıdır.
+- Yeni repo için 120 test ve canlı harcamasız keşif geçti. Bu bağımsız projeyle ücretli uçtan uca kabul henüz doğrulanmadı.
 
 Daha fazla açıklama: [English README](README.md).
+
+## En düşük maliyet ve otomatik faucet
+
+Bot artık rastgele ilk uygun miner'ı seçmez. Varsayılan olarak dizinden en fazla 100 adayı fiyatlandırır, imzalı teklif ve gerçek zincir minimumuna göre hesaplanan escrow'u karşılaştırır; hazır endpoint'leri en ucuzdan başlayarak dener. %10 pay korunur. Model tercihi eşit fiyatlarda belirleyicidir. Bu, taranan havuzdaki en düşük doğrulanmış ödemedir; bütün ağın mutlak minimumu garantisi değildir. Geniş tarama ilk seçimde daha uzun sürebilir.
+
+Bakiye, escrow ve tahmini zincir ücretini karşılamıyorsa otomatik faucet dolumu devreye girer. config.json içindeki faucet.enabled varsayılan olarak true'dur. Dolum isteğinin kimliği kalıcı saklanır; yanıt kaybolursa yeni talep kimliğiyle kör tekrar yapılmaz.
+
+2 Aralık 2026 canlı kuralları: ilk agent grant 1 test FLOP; sonraki dolum 10 FLOP; kayan 24 saatte hesap başına en fazla 10 FLOP; 24 saat bekleme ve önceki grant'ın inference için harcanmış olması şartı. Canlı servis kuralları değişebilir. Bot bekleme süresinde yeni harcama veya tekrar tekrar faucet talebi başlatmaz. Bakiye geldiğinde güncel miner fiyatını yeniden seçer. Bir faucet yanıtının kabul edilmesi, tek başına ödeme kesinleşmesi sayılmaz.
+
+İlk insan doğrulaması veya operatör işlemi istenirse bu adım atlanmaz; sebep gösterilip servis süresince beklenir. Faucet, limitinden hızlı harcayan botu sınırsız besleyemez. Otomatik dolumu kapatmak için faucet.enabled değerini false yap.
+
+WAITING_FUNDS, hiç yayın yapılmadan fon beklendiğini belirtir; kuyruktaki görev kaybolmaz. UNKNOWN ise yayın yapılmış olabileceği anlamına gelir ve aynı iş yeniden gönderilmez.
+
+Çalışan eski süreç yeni kodu otomatik yüklemez. Önce Stop-Agent.ps1 ile mevcut işi bitirip durdur; ardından Start-Agent.ps1 ile güncel sürümü başlat.

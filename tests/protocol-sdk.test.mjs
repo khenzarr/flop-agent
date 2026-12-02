@@ -429,7 +429,7 @@ test('chain minimum escrow and available balance refuse before preview or signat
     const h = harness(config); await assert.rejects(() => h.adapter.prepare({ ...draft, ...changes }, h.hooks), error => {
       assert.match(error.message, new RegExp(code));
       if (code === 'WALLET_ESCROW_TOO_LOW') assert.equal(error.minimumEscrowRaw, '1200');
-      if (code === 'WALLET_FEE_ALLOWANCE_EXCEEDED') assert.equal(error.feeEstimateRaw, '101');
+      if (code === 'WALLET_BALANCE_INSUFFICIENT') { assert.equal(error.requiredRaw, '2002'); assert.equal(error.spendableRaw, '2001'); }
       return true;
     });
     assert.equal(h.counts.signature, 0); assert.equal(h.counts.broadcast, 0); assert.equal(h.counts.saved.length, 0);

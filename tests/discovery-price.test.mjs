@@ -1,0 +1,71 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {encodeAddress} from '@polkadot/util-crypto';
+import {discover,markupMinimum,normalizeDirectory} from '../src/discovery.mjs';
+const hash='0x'+'44'.repeat(32),bytes=Uint8Array.from(Buffer.from(hash.slice(2),'hex'));
+const codec=value=>({toString:()=>String(value)});
+const address=seed=>encodeAddress(new Uint8Array(32).fill(seed),42);
+function fixture(items,{limit=100}={}){
+ const counters={offers:[],proofs:[],disconnect:0,identity:0,capacities:[],active:0,maxActive:0};
+ const identities=new Map(items.map(item=>[item.model??'model/first',{requestedSlug:item.model??'model/first',registryModel:'Fixture',registryVersion:'1',modelHash:bytes,precision:2,measuredRoot:bytes,decodePolicyHash:bytes}]));
+ const records=items.map((item,i)=>({...item,miner:item.miner??address(i+10),model:item.model??'model/first',endpoint:item.endpoint??'https://miner'+i+'.example'}));
+ const byMiner=new Map(records.map(item=>[item.miner,item]));
+ const config={modelPreference:['model/first','model/second'],excludedMiners:[],discoveryCandidatesPerRound:limit,channelDurationSeconds:10,officialOffers:'https://official.example'};
+ const head={toHex:()=>hash},at={consts:{computeChannel:{unconsentedReservationTariff:codec(1),maxUnconsentedSessionBlocks:codec(1000)}}};
+ const api={genesisHash:{toU8a:()=>bytes},rpc:{chain:{getFinalizedHead:async()=>head,getHeader:async()=>({number:codec(100)})}},disconnect:async()=>{counters.disconnect++;}};
+ const adapter={connection:async()=>({api,view:{head,at,block:100n},sdk:{readMinerCapacity:async(_api,miner)=>{counters.capacities.push(miner);return {fits:byMiner.get(miner).fits!==false,rate:byMiner.get(miner).rate??1n};}}})};
+ const dependencies={
+  getDirectory:async()=>({data:records.map(item=>({model_slug:item.model,endpoint:item.endpoint,offer:{miner:item.miner,modelHash:hash,precision:2,minEscrow:item.hint??'1'}}))}),
+  createRuntime:async opts=>({maxDuration:10n,resolveIdentity:async()=>{counters.identity++;return identities.get(opts.model);}}),
+  listOffers:async query=>{
+   counters.offers.push(query.miner);counters.active++;counters.maxActive=Math.max(counters.maxActive,counters.active);
+   await new Promise(resolve=>setImmediate(resolve));counters.active--;
+   const item=byMiner.get(query.miner);
+   if(item.refused)throw Error('PUBLIC_FIXTURE_FAILURE');
+   return {offers:[{offer:{minEscrow:BigInt(item.minimum),maxDuration:10n,expiry:item.expiry??1000n,enclaveKey:bytes,nonce:1n},minerSignature:new Uint8Array(64).fill(1)}]};
+  },
+  fetchProof:async quote=>{counters.proofs.push(quote.miner);return byMiner.get(quote.miner).proof!==false;},
+  verifyProof:value=>value,
+ };
+ const emit=[];
+ return {records,counters,config,run:()=>discover({adapter,config,root:'.',address:address(99),emit:e=>emit.push(e),dependencies}),emit};
+}
+test('selection compares miners instead of accepting first valid directory row or unsigned price hint',async()=>{
+ const h=fixture([{minimum:15n*10n**18n,hint:'1'},{minimum:850n*10n**16n,hint:'999999999999999999999'},{minimum:899n*10n**16n}]);
+ const selected=await h.run();
+ assert.equal(selected.miner,h.records[1].miner);assert.equal(selected.escrowRaw,'9350000000000000000');
+ assert.equal(h.counters.offers.length,3);assert.deepEqual(h.counters.proofs,[h.records[1].miner]);assert.equal(h.counters.identity,1);assert.equal(h.counters.disconnect,1);
+ assert.equal(selected.selection.strategy,'lowest-verified-escrow');assert.equal(selected.selection.verifiedQuotes,3);
+});
+test('actual chain floor can make a cheap signed offer more expensive than another miner',async()=>{
+ const h=fixture([{minimum:1n,rate:100n},{minimum:300n,rate:1n}]);
+ const selected=await h.run();assert.equal(selected.miner,h.records[1].miner);assert.equal(selected.forceMinimumRaw,'10');assert.equal(selected.escrowRaw,'330');
+});
+test('unready cheapest endpoint falls back in ascending price order without probing more expensive candidates',async()=>{
+ const h=fixture([{minimum:1000n},{minimum:100n,proof:false},{minimum:200n}]);
+ const selected=await h.run();assert.equal(selected.miner,h.records[2].miner);
+ assert.deepEqual(h.counters.proofs,[h.records[1].miner,h.records[2].miner]);
+ assert.ok(h.emit.some(e=>e.reason==='ENDPOINT_PROOF_INVALID'));
+});
+test('prices above Number safe integer range retain exact ordering and upward rounding',async()=>{
+ const h=fixture([{minimum:9007199254740993n},{minimum:9007199254740992n}]);
+ const selected=await h.run();assert.equal(selected.miner,h.records[1].miner);assert.equal(selected.escrowRaw,markupMinimum(9007199254740992n).toString());
+});
+test('lower payment takes priority over model preference; preference resolves equal-price ties',async()=>{
+ const lower=fixture([{minimum:1000n,model:'model/first'},{minimum:200n,model:'model/second'}]);assert.equal((await lower.run()).model,'model/second');
+ const tied=fixture([{minimum:200n,model:'model/second'},{minimum:200n,model:'model/first'}]);assert.equal((await tied.run()).model,'model/first');
+});
+test('own funding account, expired terms and unavailable capacity never become candidates to fund',async()=>{
+ const h=fixture([{minimum:1n,miner:address(99)},{minimum:2n,expiry:99n},{minimum:3n,fits:false},{minimum:400n}]);
+ const selected=await h.run();assert.equal(selected.miner,h.records[3].miner);
+ assert.ok(!h.counters.offers.includes(address(99)));assert.deepEqual(h.counters.proofs,[h.records[3].miner]);
+});
+test('quote work is bounded to four concurrent providers, and selection scope reports the configured pool',async()=>{
+ const h=fixture(Array.from({length:10},(_,i)=>({minimum:BigInt(100+i)})),{limit:7});
+ const selected=await h.run();assert.equal(h.counters.offers.length,7);assert.ok(h.counters.maxActive<=4);assert.equal(selected.selection.directoryCandidates,10);assert.equal(selected.selection.pricedCandidates,7);
+});
+test('same miner slug and endpoint with different hash or precision are distinct identity hints',()=>{
+ const item={offer:{miner:address(10),modelHash:hash,precision:2},model_slug:'model/first',endpoint:'https://miner.example'};
+ const rows=normalizeDirectory({data:[item,{...item,offer:{...item.offer,modelHash:'0x'+'55'.repeat(32)}},{...item,offer:{...item.offer,precision:1}}]},{modelPreference:['model/first']});
+ assert.equal(rows.length,3);
+});

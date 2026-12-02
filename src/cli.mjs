@@ -18,7 +18,7 @@ async function address(){try{return await readWalletAddress(root);}catch(e){if(e
 async function main(){
  const config=validateConfig(JSON.parse(await readFile(resolve(flag('--config')??resolve(root,'config.json')),'utf8')));
  if(command==='status'){
-  const rows=await new Store(root).list();emit({event:'status',wallet:await address(),jobs:rows.length,complete:rows.filter(r=>r.status==='COMPLETE').length,unknown:rows.filter(r=>r.status==='UNKNOWN').length,settledEscrowFlop:formatFlop(rows.filter(r=>r.status==='COMPLETE').reduce((n,r)=>n+BigInt(r.candidate.escrowRaw),0n)),airdrop:'UNVERIFIED',recent:rows.slice(-10).map(r=>({id:r.id,status:r.status,task:r.task.kind,model:r.candidate.model,correct:r.assessment?.correct??null}))});return;
+  const rows=await new Store(root).list();emit({event:'status',wallet:await address(),jobs:rows.length,complete:rows.filter(r=>r.status==='COMPLETE').length,unknown:rows.filter(r=>r.status==='UNKNOWN').length,waitingFunds:rows.filter(r=>r.status==='WAITING_FUNDS').length,settledEscrowFlop:formatFlop(rows.filter(r=>r.status==='COMPLETE').reduce((n,r)=>n+BigInt(r.candidate.escrowRaw),0n)),airdrop:'UNVERIFIED',recent:rows.slice(-10).map(r=>({id:r.id,status:r.status,task:r.task.kind,model:r.candidate.model,correct:r.assessment?.correct??null}))});return;
  }
  if(command==='demo'){
   const demoRoot=await mkdtemp(resolve(tmpdir(),'flopagent-demo-'));const store=new Store(demoRoot);
