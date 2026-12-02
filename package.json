@@ -1,0 +1,23 @@
+{
+  "name": "flopagent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone Windows FLOP Testnet agent",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "doctor": "node src/cli.mjs doctor",
+    "discover": "node src/cli.mjs discover",
+    "demo": "node src/cli.mjs demo"
+  },
+  "dependencies": {
+    "@flop-labs/sdk": "0.14.1",
+    "@polkadot/api": "17.0.2",
+    "@polkadot/keyring": "14.0.3",
+    "@polkadot/util": "14.0.3",
+    "@polkadot/util-crypto": "14.0.3"
+  }
+}

@@ -1,0 +1,263 @@
+# FLOP Agent for PowerShell
+
+A standalone Windows agent that discovers serving miners, runs test tasks and records verified inference payments on FLOP Testnet. Import your encrypted wallet once, then start it from PowerShell.
+
+[Quick start in Turkish](QUICKSTART.tr.md) · [Configuration](config.json) · [Official FLOP docs](https://docs.flop.network/docs/agent-integration)
+
+![FLOP Agent workflow: discover, verify, price, run and record](docs/images/workflow.svg)
+
+> Current scope: Windows PowerShell 5.1/7, Node.js 22+, SDK 0.14.1. This repository passed 90 tests and live read-only discovery. A paid acceptance cycle from this standalone repository has not yet been verified.
+
+## What it does
+
+- Finds miner/model/endpoint candidates automatically.
+- Checks signed offer terms, registered model identity, endpoint proof and active capacity.
+- Pays **110% of the larger of the verified offer minimum and chain force-open minimum**, rounded up in raw units.
+- Runs one job at a time with automatic wallet signing.
+- Generates random benchmark tasks and saves answers and payment evidence.
+- Retains uncertain outcomes without resubmitting the original paid request.
+
+The default policy has **no total-spending cap**. Cooperative settlement spends the **whole escrow**, and chain fees are additional. Escrow is the payment, not a refundable token allowance.
+
+## Step 1 — Check the prerequisites
+
+You need Windows PowerShell 5.1 or PowerShell 7, Node.js 22+, Git, pnpm 11 and a funded FLOP Testnet account with an encrypted Polkadot JSON backup.
+
+~~~powershell
+$PSVersionTable.PSVersion
+node --version
+git --version
+pnpm --version
+~~~
+
+Install Node.js from [nodejs.org](https://nodejs.org/en/download) if needed. If pnpm is missing, install the version used by this project:
+
+~~~powershell
+npm install --global pnpm@11.25.0
+~~~
+
+No BLACKBOX process, gateway API key or browser wallet popup is required after wallet import.
+
+## Step 2 — Clone and install
+
+Open PowerShell in the folder where you keep projects:
+
+~~~powershell
+git clone https://github.com/khenzarr/flop-agent.git
+cd flop-agent
+pnpm install --frozen-lockfile
+~~~
+
+If you already cloned the repository, use its existing folder.
+
+![Setup sequence: clone, install, import and check](docs/images/setup.svg)
+
+## Step 3 — Try the offline demo
+
+This uses synthetic identities and transactions. It makes **no network calls and no payments**.
+
+~~~powershell
+.\Start-Agent.ps1 -Mode demo
+~~~
+
+You should see three demo-job results labelled **SIMULATED_NO_NETWORK**. Their COMPLETE status belongs only to the simulation.
+
+![Illustrative terminal showing the offline demo, clearly labelled simulated](docs/images/terminal-demo.svg)
+
+The terminal visual illustrates the recorded offline demo. It is not evidence of a paid Testnet transaction.
+
+## Step 4 — Import your encrypted wallet once
+
+Use a standard **encrypted Polkadot JSON keystore** for the funded Testnet account. A watch-only account cannot sign. Keep your backup outside the repository where possible:
+
+~~~powershell
+.\scripts\Import-Wallet.ps1 -KeystorePath "C:\WalletBackups\flop-wallet.json"
+~~~
+
+Enter the keystore password at the local hidden prompt. Import validates the wallet before saving it.
+
+The local vault stores the encrypted wallet JSON and a password protected with **Windows current-user DPAPI**. The process unlocks the signing key only in memory. Another Windows user or machine cannot use the DPAPI password file. Keep the original encrypted backup and password.
+
+Never put a seed, private key or password into command arguments, config, screenshots, issues or chat. Wallet exports and the entire .local directory stay outside Git.
+
+### Optional: store a DID key
+
+~~~powershell
+.\scripts\Import-Did.ps1 -KeyFile "C:\IdentityBackups\did-key.json"
+~~~
+
+This seals the file with DPAPI. **Direct compute transactions do not use the DID**, send it to miners or establish reward attribution. Technocore room integration is not implemented here.
+
+## Step 5 — Check installation and network
+
+~~~powershell
+.\Start-Agent.ps1 -Mode doctor
+~~~
+
+Doctor reports SDK, wallet-import status and pinned Testnet network identity. With an imported wallet, it also reads the spendable balance. It does not unlock the wallet for signing.
+
+A network error means the RPC could not be verified; it is not evidence that payment was sent.
+
+## Step 6 — Run a live dry run
+
+~~~powershell
+.\Start-Agent.ps1 -Mode dry-run -Once
+~~~
+
+This finds and verifies a miner, generates a task and displays escrow. It does **not** sign or open escrow.
+
+For example, a verified minimum of 7.5 test FLOP produces an 8.25 test FLOP escrow. The minimum depends on the selected miner and chain state; this is not a fixed price.
+
+To inspect a candidate without generating a task:
+
+~~~powershell
+.\Start-Agent.ps1 -Mode discover
+~~~
+
+Discovery can POST an unfunded random challenge to /session/info-proof. That is a proof request, not a paid compute session.
+
+## Step 7 — Run one paid job
+
+After reviewing the dry-run behavior:
+
+~~~powershell
+.\Start-Agent.ps1 -Once
+~~~
+
+This unlocks the imported wallet and signs automatically. No browser approval popup is expected.
+
+The agent saves private recovery intent and journals each write before submission. If identity, minimum or offer validity changes during preparation, it discards that unsigned preparation rather than silently increasing payment.
+
+### Read the result correctly
+
+| Result | Meaning |
+| --- | --- |
+| COMPLETE with FINALIZED_EXACT | Inference/payment completed and exact finalized payment evidence was matched. |
+| Correct output | The model matched the expected answer/format, independently of payment finality. |
+| FAILED_NO_SEND | No chain submission or paid miner POST was journaled. |
+| UNKNOWN | Submission may have happened. The original request is retained and not automatically replayed. |
+| REFUNDED | Read-only reconciliation matched exact finalized refund evidence. |
+| UNVERIFIED eligibility | No airdrop allocation or voucher earning has been established. |
+
+A model can give the wrong format while payment still settles. A saved answer alone does not establish finalized payment.
+
+## Step 8 — Start continuous operation
+
+~~~powershell
+.\Start-Agent.ps1
+~~~
+
+Keep PowerShell running. It selects miners, generates tasks and processes jobs serially. Default task families are arithmetic, sorting, unit conversion and structured extraction.
+
+| Setting | Default behavior |
+| --- | --- |
+| Total spending | No application cap |
+| Per-job amount | ceil(max(offer minimum, chain minimum) × 110 / 100) |
+| Concurrency | One serial wallet job |
+| Delay after a round | 15 seconds |
+| Retry delay when no suitable candidate is ready | 30 seconds |
+| Channel request | 1,200 seconds |
+| Output assessment | Exact answer/format, separate from settlement |
+| Airdrop accounting | Not estimated; eligibility stays UNVERIFIED |
+
+Review [config.json](config.json) for model preferences, delays and exclusions. The funding account itself is excluded as a miner. Add other miners you control to excludedMiners.
+
+### Use your own task queue
+
+Set tasks.queueFile in config.json to a local JSON file such as my-tasks.json:
+
+~~~json
+[
+  {
+    "id": "release-summary-001",
+    "prompt": "Summarize these release notes in three concise bullets: ..."
+  }
+]
+~~~
+
+Each unique ID is attempted once, including unknown outcomes. The original paid request is never blindly replayed.
+
+## Step 9 — Monitor or stop
+
+Use another PowerShell window in the same repository folder.
+
+~~~powershell
+.\Start-Agent.ps1 -Mode status
+~~~
+
+Finish the current job, then stop before another one:
+
+~~~powershell
+.\Stop-Agent.ps1
+~~~
+
+Stop local waiting when possible:
+
+~~~powershell
+.\Stop-Agent.ps1 -Now
+~~~
+
+Stop -Now cannot undo a request or refund escrow. Paid interrupted outcomes remain recorded for reconciliation.
+
+## Step 10 — Reconcile an uncertain payment
+
+~~~powershell
+.\Start-Agent.ps1 -Mode reconcile
+~~~
+
+Reconciliation is **read-only**. It neither unlocks the wallet nor resubmits the original operation. It uses stored intent and claim to find exact finalized settlement or refund evidence.
+
+Paid waits have no application deadline. If a miner or network stops responding, use Stop -Now and inspect/reconcile the record rather than assuming nothing happened.
+
+## Troubleshooting
+
+| What you see | What to do |
+| --- | --- |
+| Script execution is blocked | Use a process-scoped override for your local script, not a machine-wide policy change. Example: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Start-Agent.ps1 -Mode demo |
+| Node.js/dependencies missing | Install Node.js 22+, then run pnpm install --frozen-lockfile in this folder. |
+| WALLET_NOT_IMPORTED | Import an encrypted Polkadot JSON backup with scripts/Import-Wallet.ps1. |
+| WALLET_UNLOCK_FAILED | Check backup password/account type. Re-import deliberately with -Replace if needed. |
+| DPAPI vault cannot be opened | Use the Windows account that imported it, or import the original backup on the new account. |
+| No verified serving miner | Continuous operation waits/retries. Catalog listing alone is not serving readiness. |
+| UNKNOWN | Retain the record and run read-only reconciliation. Do not manually resubmit the same job. |
+| AGENT_ALREADY_RUNNING | Keep one engine per wallet; inspect the existing process. |
+| LOCK_NEEDS_INSPECTION | Inspect process/guard state before repair. Corrupt or abandoned guards are not deleted blindly. |
+
+## Protocol and discovery details
+
+Community FLOPMesh URLs/model slugs are untrusted hints. Official mailbox offers are checked with SDK listDirectSessionOffers for miner signature, model/precision, fee profile, expiry and unused nonce.
+
+A fresh endpoint challenge binds pinned genesis, miner account, signed-offer enclave key and finalized registry identity. Backend name is enclave-signed; registered hash/root/policy/precision stay fixed. The agent checks active capacity and chain minimum, validates public DNS and pins resolved request addresses.
+
+Community URLs are **not miner-signed endpoint advertisements**. The offer-key proof demonstrates enclave-key control at the reached URL.
+
+SDK 0.14.1 supports durable onPrepared only with via=force. This version uses that durable force path. Signed offers are selection/pricing references, **not accepted offer contracts**. There is no silent auto fallback. Internal imports are version-pinned and protocol-tested.
+
+Protocol/transport were derived from the separately tested BLACKBOX integration and copied here. There are no runtime imports from the old checkout.
+
+## Private state and recovery
+
+Ignored .local/runs contains tasks, answers, private recovery session keys, verified claims and write journals. **Never publish raw state or vault files.**
+
+A wallet process lock prevents concurrent engines. Ordinary dead-process locks auto-recover; interrupted work is quarantined without replay. Windows sharing retries replace only the same saved bytes, not business requests.
+
+## Airdrop scope
+
+Checked 2 December 2026: official pages still describe an **unscored opening**. Agent allocation is described as compute purchased in settled sessions, not raw request count. Manufactured activity may be excluded.
+
+Random benchmarks do not establish useful independent demand or airdrop eligibility. This project reports UNVERIFIED eligibility and estimates no rewards/vouchers.
+
+- [Official airdrop terms](https://flop.finance/airdrop/)
+- [Official Testnet status](https://flop.finance/testnet/)
+- [Named-miner guide](https://docs.flop.network/docs/send-to-specific-miner)
+- [SDK 0.14.1 release](https://github.com/flop-labs/network/releases/tag/sdk%2Fv0.14.1)
+
+## Development and validation
+
+~~~powershell
+pnpm test
+~~~
+
+The 90-test suite covers synthetic wallet import, exact signatures, real SDK protocol composition, endpoint proof binding, unknown outcomes, Windows atomic persistence, process locks and pricing. Live read-only discovery and the PowerShell dry-run path passed.
+
+**No paid acceptance cycle has been verified from this standalone repository.** Previous manual BLACKBOX success is not acceptance evidence for this automation.

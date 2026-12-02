@@ -1,0 +1,22 @@
+{
+  "network": "testnet",
+  "rpc": "wss://testnet.flop.network/",
+  "officialOffers": "https://mailbox.testnet.flop.network",
+  "endpointDirectory": "https://flopmesh.com/api/session-offers?limit=100",
+  "modelPreference": [
+    "qwen/qwen3-8b",
+    "qwen/qwen3-4b",
+    "qwen/qwen3-14b"
+  ],
+  "totalBudgetFlop": null,
+  "minimumMultiplierPercent": 110,
+  "channelDurationSeconds": 1200,
+  "intervalSeconds": 15,
+  "retrySeconds": 30,
+  "discoveryCandidatesPerRound": 8,
+  "excludedMiners": [],
+  "tasks": {
+    "mode": "random-benchmark",
+    "queueFile": null
+  }
+}
