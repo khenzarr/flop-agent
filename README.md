@@ -6,7 +6,7 @@ A standalone Windows agent that discovers serving miners, runs test tasks and re
 
 ![FLOP Agent workflow: discover, verify, price, run and record](docs/images/workflow.svg)
 
-> Current scope: Windows PowerShell 5.1/7, Node.js 22+, SDK 0.14.1. This repository passed 120 tests and live read-only discovery. A paid acceptance cycle from this standalone repository has not yet been verified.
+> Current scope: Windows PowerShell 5.1/7, Node.js 22+, SDK 0.14.1. This repository passed 120 tests and live read-only discovery. 
 
 ## What it does
 
