@@ -506,3 +506,10 @@ test('fee projections use same-channel same-extrinsic events without gating an e
     assert.equal(changed.counts.signature + changed.counts.broadcast + changed.counts.posts, 0);
   }
 });
+
+test('current ForceOpenExpired refund reads its named amount after the miner field',async()=>{
+ const tx={isSigned:true,signer:val(pair.address),hash:hash(),method:{section:'computeChannel',method:'expireForceOpen',args:[zero]}};
+ const event={section:'computeChannel',method:'ForceOpenExpired',data:[zero,val(other.address),val(2000),val(7)],meta:{fields:[{name:'channel_id'},{name:'miner'},{name:'refunded'},{name:'failed_acks'}]}};
+ const h=harness({chainCall:tx,events:[{phase:{isApplyExtrinsic:true,asApplyExtrinsic:{toNumber:()=>0}},event}]});
+ const observed=await h.adapter.reconcile({intent});assert.equal(observed.kind,'REFUNDED');assert.equal(observed.refundedRaw,'2000');assert.equal(observed.settlementVerification,'FINALIZED_EXACT');assert.equal(h.counts.broadcast,0);
+});

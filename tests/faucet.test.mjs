@@ -162,3 +162,41 @@ test('human or operator action pauses for a full server cooldown and remains vis
   h.setBalance(100n);assert.equal((await new AutoFaucet(h.options).ensureFunds(args)).ready,true);assert.equal(h.counts.claim,1);
  }
 });
+
+test('faucet server status remains visible without exposing the claim signature',async t=>{
+ const h=await fixture(t);h.options.claim=async(a,c)=>{await c.sign(new TextEncoder().encode(d10AgentClaimMessage(a,c.nonce)));return {outcome:'refused',reason:'faucet_busy',status:503,retryAfterSeconds:3600};};
+ const result=await new AutoFaucet(h.options).ensureFunds({wallet:h.wallet,adapter:h.adapter,requiredRaw:'100'});
+ assert.equal(result.httpStatus,503);assert.equal(h.events.at(-1).httpStatus,503);
+ assert.equal((await h.state()).accounts[h.wallet.address].active.lastResult.reason,'faucet_busy');
+ assert.equal(JSON.stringify(h.events).includes('signature'),false);
+});
+
+
+test('unsupported runtime stays visible and never signs a faucet claim',async t=>{
+ const h=await fixture(t);h.adapter.account=async()=>{throw Object.assign(Error('private provider details'),{code:'WALLET_RUNTIME_UNSUPPORTED'});};
+ const result=await new AutoFaucet(h.options).ensureFunds({wallet:h.wallet,adapter:h.adapter,requiredRaw:'1'});
+ assert.equal(result.reason,'FAUCET_BALANCE_UNAVAILABLE');assert.equal(result.causeCode,'WALLET_RUNTIME_UNSUPPORTED');
+ assert.equal(h.counts.claim,0);assert.equal(h.counts.sign,0);assert.ok(!JSON.stringify(result).includes('private provider'));
+});
+
+test('provider diagnostics are not exposed by balance failure reporting',async t=>{
+ const h=await fixture(t);h.adapter.account=async()=>{throw Error('private provider token');};
+ const result=await new AutoFaucet(h.options).ensureFunds({wallet:h.wallet,adapter:h.adapter,requiredRaw:'1'});
+ assert.deepEqual(result,{ready:false,reason:'FAUCET_BALANCE_UNAVAILABLE'});
+});
+
+test('eligible background faucet checks continue with spendable wallet funds while cooldown still prevents a second claim',async t=>{
+ const h=await fixture(t);h.setBalance(1000n);
+ h.options.claim=async(a,c)=>{h.counts.claim++;await c.sign(new TextEncoder().encode(d10AgentClaimMessage(a,c.nonce)));return {success:true,outcome:'accepted',transferStatus:'finalized',txHash:'0x'+'44'.repeat(32)};};
+ const faucet=new AutoFaucet(h.options),args={wallet:h.wallet,adapter:h.adapter,requiredRaw:'0',claimWhenEligible:true};
+ assert.equal((await faucet.ensureFunds(args)).outcome,'accepted');assert.equal(h.counts.claim,1);
+ h.advance(301000);await faucet.ensureFunds(args);assert.equal(h.counts.claim,1);
+ h.advance(86400000);await faucet.ensureFunds(args);assert.equal(h.counts.claim,2);
+});
+
+test('background faucet claim persists accepted funding even if the public balance RPC is unavailable',async t=>{
+ const h=await fixture(t);h.adapter.account=async()=>{throw Error('RPC_RATE_LIMITED');};
+ h.options.claim=async(a,c)=>{h.counts.claim++;await c.sign(new TextEncoder().encode(d10AgentClaimMessage(a,c.nonce)));return {success:true,outcome:'accepted',transferStatus:'finalized',txHash:'0x'+'66'.repeat(32)};};
+ const result=await new AutoFaucet(h.options).ensureFunds({wallet:h.wallet,adapter:h.adapter,requiredRaw:'0',claimWhenEligible:true});
+ assert.equal(h.counts.claim,1);assert.equal(result.reason,'FAUCET_BALANCE_UNAVAILABLE');assert.equal((await h.state()).accounts[h.wallet.address].active.status,'ACCEPTED_FINALIZED');
+});

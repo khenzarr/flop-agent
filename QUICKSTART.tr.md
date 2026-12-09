@@ -128,7 +128,7 @@ Daha fazla açıklama: [English README](README.md).
 
 Bot artık rastgele ilk uygun miner'ı seçmez. Varsayılan olarak dizinden en fazla 100 adayı fiyatlandırır, imzalı teklif ve gerçek zincir minimumuna göre hesaplanan escrow'u karşılaştırır; hazır endpoint'leri en ucuzdan başlayarak dener. %10 pay korunur. Model tercihi eşit fiyatlarda belirleyicidir. Bu, taranan havuzdaki en düşük doğrulanmış ödemedir; bütün ağın mutlak minimumu garantisi değildir. Geniş tarama ilk seçimde daha uzun sürebilir.
 
-Bakiye, escrow ve tahmini zincir ücretini karşılamıyorsa otomatik faucet dolumu devreye girer. config.json içindeki faucet.enabled varsayılan olarak true'dur. Dolum isteğinin kimliği kalıcı saklanır; yanıt kaybolursa yeni talep kimliğiyle kör tekrar yapılmaz.
+Boş hesap, miner taramasından önce ilk faucet dolumunu ister. Sonraki görevlerde bakiye, escrow ve tahmini zincir ücretini karşılamıyorsa otomatik dolum devreye girer. Fonlama beklenirken minerler yeniden taranmaz; cüzdana bağlı bekleme kaydı yeniden başlatmada korunur. config.json içindeki faucet.enabled varsayılan olarak true'dur. Dolum isteğinin kimliği kalıcı saklanır; yanıt kaybolursa yeni talep kimliğiyle kör tekrar yapılmaz.
 
 2 Aralık 2026 canlı kuralları: ilk agent grant 1 test FLOP; sonraki dolum 10 FLOP; kayan 24 saatte hesap başına en fazla 10 FLOP; 24 saat bekleme ve önceki grant'ın inference için harcanmış olması şartı. Canlı servis kuralları değişebilir. Bot bekleme süresinde yeni harcama veya tekrar tekrar faucet talebi başlatmaz. Bakiye geldiğinde güncel miner fiyatını yeniden seçer. Bir faucet yanıtının kabul edilmesi, tek başına ödeme kesinleşmesi sayılmaz.
 

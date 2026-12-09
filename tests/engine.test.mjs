@@ -106,3 +106,91 @@ test('a market refresh keeps an unsigned queue item available for the next fresh
  await runAgent({root,config:{...config,tasks:{queueFile:'queue.json'}},wallet:{address:'fixture'},once:true,adapter:next.adapter,discoverMiner:async()=>selected});
  const rows=await store.list();assert.equal(rows[0].status,'RESELECT');assert.equal(rows[1].status,'COMPLETE');assert.equal(rows[0].task.id,rows[1].task.id);assert.equal(rows[0].journal.length,0);
 });
+
+test('an empty wallet requests its starter before any miner discovery',async t=>{
+ const store=await fixture(t),root=resolve(store.root,'..'),h=runnerAdapter(selected);let balance='0',funded=0,discoveries=0;
+ h.adapter.account=async()=>({spendableRaw:balance});
+ await runAgent({root,config:{...config,faucet:{enabled:true}},wallet:{address:'fixture'},once:true,adapter:h.adapter,
+  discoverMiner:async()=>{assert.equal(balance,'1000');discoveries++;return selected;},createTask:()=>task,
+  faucet:{ensureFunds:async options=>{assert.equal(options.requiredRaw,'1');funded++;balance='1000';return {ready:true};}}});
+ assert.equal(funded,1);assert.equal(discoveries,1);assert.equal((await store.list())[0].status,'COMPLETE');
+});
+test('funding retries do not repeat miner discovery and persisted waits remain bound to payer',async t=>{
+ const store=await fixture(t),root=resolve(store.root,'..'),h=runnerAdapter(selected),original=h.adapter.prepare;
+ let calls=0,prepares=0,discoveries=0;
+ h.adapter.prepare=async(...args)=>{if(++prepares===1)throw Object.assign(Error('WALLET_BALANCE_INSUFFICIENT'),{requiredRaw:'112'});return original(...args);};
+ await runAgent({root,config,wallet:{address:'fixture'},adapter:h.adapter,createTask:()=>task,
+  discoverMiner:async()=>{discoveries++;return selected;},
+  faucet:{ensureFunds:async()=>++calls<3?{ready:false,reason:'faucet_busy',nextCheckAt:new Date(Date.now()+5).toISOString()}:{ready:true}},
+  emit:e=>{if(e.event==='job-finished'&&e.status==='COMPLETE')void writeFile(resolve(store.root,'stop'),'stop');}});
+ assert.equal(calls,3);assert.equal(discoveries,2);
+ const rows=await store.list();assert.equal(rows[0].paymentAddress,'fixture');assert.equal(rows[0].status,'RESELECT_AFTER_FUNDING');assert.equal(rows[1].status,'COMPLETE');
+});
+
+
+test('restart resumes only the matching payer funding target before discovery',async t=>{
+ const store=await fixture(t),root=resolve(store.root,'..'),h=runnerAdapter(selected);
+ await executeRecorded({store,candidate:selected,task,paymentAddress:'fixture',session:async()=>{throw Object.assign(Error('WALLET_BALANCE_INSUFFICIENT'),{requiredRaw:'112'});}});
+ let claims=0,discoveries=0;
+ await runAgent({root,config,wallet:{address:'fixture'},once:true,adapter:h.adapter,
+  discoverMiner:async()=>{discoveries++;return selected;},
+  faucet:{ensureFunds:async o=>{claims++;assert.equal(o.requiredRaw,'112');return {ready:false,reason:'faucet_busy',nextCheckAt:new Date(Date.now()+300000).toISOString()};}}});
+ assert.equal(claims,1);assert.equal(discoveries,0);assert.equal((await store.list()).length,1);
+ await runAgent({root,config,wallet:{address:'different-payer'},once:true,adapter:h.adapter,createTask:()=>task,
+  discoverMiner:async()=>{discoveries++;return selected;},faucet:{ensureFunds:async()=>{throw Error('WRONG_PAYER_FUNDING');}}});
+ assert.equal(discoveries,1);assert.equal((await store.list()).at(-1).status,'COMPLETE');
+});
+
+test('funding can read balance independently of a broken payment socket and releases its reader',async t=>{
+ const store=await fixture(t),root=resolve(store.root,'..'),h=runnerAdapter(selected);let closed=0,checks=0;
+ h.adapter.account=async()=>{throw Error('BROKEN_SOCKET');};
+ const reader={account:async()=>({spendableRaw:'0'}),closeConnection:async()=>{closed++;}};
+ await runAgent({root,config:{...config,faucet:{enabled:true}},wallet:{address:'fixture'},once:true,adapter:h.adapter,fundingAdapter:reader,
+  discoverMiner:async()=>selected,createTask:()=>task,
+  faucet:{ensureFunds:async o=>{assert.equal(o.adapter,reader);checks++;return {ready:true};}}});
+ assert.equal(checks,1);assert.equal(closed,1);assert.equal((await store.list())[0].status,'COMPLETE');
+});
+
+
+const starterPolicy={enabled:true,preferredBalanceRaw:'900',minimumEscrowRaw:'100',maximumMinimumRaw:'100',directoryFile:'starter.json',modelPreference:['fixture'],channelDurationSeconds:600};
+test('starter payment runs cheaply once, waits for refill, then restores the original worker config',async t=>{
+ const store=await fixture(t),root=resolve(store.root,'..');const first=runnerAdapter(selected);let balance='200',claims=0;
+ first.adapter.account=async()=>({spendableRaw:balance});const c={...config,directoryFile:'preferred.json',bootstrap:starterPolicy};
+ await runAgent({root,config:c,wallet:{address:'fixture'},once:true,adapter:first.adapter,discoverMiner:async o=>{assert.equal(o.config.directoryFile,'starter.json');return {...selected,paymentFloorRaw:'100'};},createTask:()=>task});
+ assert.equal((await store.list())[0].candidate.routingPhase,'bootstrap');assert.equal(first.observed[0].maxDurationSeconds,600);
+ balance='50';
+ await runAgent({root,config:c,wallet:{address:'fixture'},once:true,adapter:first.adapter,discoverMiner:async()=>{throw Error('MUST_WAIT_FOR_REFILL');},faucet:{ensureFunds:async o=>{claims++;assert.equal(o.requiredRaw,'900');return {ready:false,reason:'FAUCET_COOLDOWN'};}}});
+ assert.equal(claims,1);assert.equal((await store.list()).length,1);
+ balance='1000';
+ await runAgent({root,config:c,wallet:{address:'fixture'},once:true,adapter:first.adapter,discoverMiner:async o=>{assert.equal(o.config.directoryFile,'preferred.json');return selected;},createTask:()=>task});
+ assert.equal((await store.list()).at(-1).candidate.routingPhase,'preferred');
+});
+test('an unfunded expensive preferred preview does not trap the initial wallet outside the starter pool',async t=>{
+ const store=await fixture(t),root=resolve(store.root,'..'),h=runnerAdapter(selected);h.adapter.account=async()=>({spendableRaw:'200'});
+ await executeRecorded({store,candidate:selected,task,paymentAddress:'fixture',session:async()=>{throw Object.assign(Error('WALLET_BALANCE_INSUFFICIENT'),{requiredRaw:'900'});}});
+ await runAgent({root,config:{...config,bootstrap:starterPolicy},wallet:{address:'fixture'},once:true,adapter:h.adapter,discoverMiner:async()=>selected,createTask:()=>task,faucet:{ensureFunds:async()=>{throw Error('SHOULD_NOT_REQUEST_REFILL_BEFORE_STARTER');}}});
+ const rows=await store.list();assert.equal(rows[0].status,'RESELECT_BOOTSTRAP');assert.equal(rows[1].status,'COMPLETE');
+});
+
+
+test('starter escrow fits but transient opening fee does not: no refill request and no signature',async t=>{
+ const store=await fixture(t),root=resolve(store.root,'..'),h=runnerAdapter(selected);h.adapter.account=async()=>({spendableRaw:'200'});
+ h.adapter.prepare=async()=>{throw Object.assign(Error('WALLET_BALANCE_INSUFFICIENT'),{requiredRaw:'300',spendableRaw:'200'});};
+ await runAgent({root,config:{...config,bootstrap:starterPolicy},wallet:{address:'fixture'},once:true,adapter:h.adapter,discoverMiner:async()=>selected,createTask:()=>task,faucet:{ensureFunds:async()=>{throw Error('MUST_WAIT_FOR_FEES_NOT_REFILL');}}});
+ const [row]=await store.list();assert.equal(row.status,'WAITING_FEES');assert.equal(row.requiredRaw,'300');assert.equal(row.journal.length,0);
+});
+
+test('continuous mode isolates old uncertain jobs and can buy a distinct job while maintenance checks faucet',async t=>{
+ const store=await fixture(t),root=resolve(store.root,'..'),h=runnerAdapter(selected);h.adapter.account=async()=>({spendableRaw:'200'});h.adapter.reconcile=async()=>({kind:'UNKNOWN',settlementVerification:'NOT_VERIFIED'});
+ await executeRecorded({store,candidate:{...selected,miner:'old-miner',routingPhase:'bootstrap'},task,paymentAddress:'fixture',session:async hooks=>{await hooks.saveIntent({fixture:true});await hooks.beforeWrite('chain-submit');throw Error('UNCONFIRMED');}});
+ const continuousEvents=[];let checked=0;await runAgent({emit:e=>continuousEvents.push(e),root,config:{...config,bootstrap:starterPolicy,continuous:{enabled:true,directoryFile:'pool.json',reserveRaw:'10',checkSeconds:30}},wallet:{address:'fixture'},once:true,adapter:h.adapter,createTask:()=>({...task,id:'new-task'}),faucet:{ensureFunds:async o=>{assert.equal(o.claimWhenEligible,true);checked++;return {ready:true};}},discoverMiner:async o=>{assert.ok(o.config.excludedMiners.includes('old-miner'));assert.equal(o.config.directoryFile,'pool.json');assert.equal(o.config.maximumEscrowRaw,'190');return selected;}});
+ const rows=await store.list();assert.equal(rows.length,2,JSON.stringify(continuousEvents));assert.equal(rows[0].status,'UNKNOWN');assert.equal(rows[1].status,'COMPLETE');assert.equal(checked,1);
+});
+
+test('continuous purchases ignore a saved future pacing delay and advance immediately between funded jobs',{timeout:5000},async t=>{
+ const store=await fixture(t),root=resolve(store.root,'..'),h=runnerAdapter(selected);h.adapter.account=async()=>({spendableRaw:'1000'});h.adapter.reconcile=async()=>({kind:'UNKNOWN',settlementVerification:'NOT_VERIFIED'});
+ await store.init();const pacing={version:1,lastJobId:'old',nextPurchaseAt:'2099-01-01T00:00:00.000Z'};await writeFile(resolve(store.root,'continuous-state.json'),JSON.stringify(pacing));
+ await writeFile(resolve(root,'queue.json'),JSON.stringify([{...task,id:'first'},{...task,id:'second'}]));const events=[];
+ await runAgent({root,config:{...config,intervalSeconds:86400,tasks:{queueFile:'queue.json'},continuous:{enabled:true,directoryFile:'pool.json',reserveRaw:'0',checkSeconds:30}},wallet:{address:'fixture'},adapter:h.adapter,discoverMiner:async()=>selected,faucet:{ensureFunds:async()=>({ready:true})},emit:e=>events.push(e)});
+ const rows=await store.list();assert.deepEqual(rows.map(r=>r.status),['COMPLETE','COMPLETE']);assert.deepEqual(rows.map(r=>r.task.id),['first','second']);assert.ok(!events.some(e=>e.event==='purchase-paced'));
+});

@@ -1,3 +1,4 @@
+import {connectResilientReadApi} from './protocol/rpc.mjs';
 import {readFile,mkdtemp,rm,access} from 'node:fs/promises';
 import {dirname,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -13,6 +14,7 @@ const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const command=process.argv[2]??'doctor';
 const flag=name=>{const i=process.argv.indexOf(name);return i<0?undefined:process.argv[i+1];};
 const emit=value=>process.stdout.write(json({at:new Date().toISOString(),...value})+'\n');
+const createAdapter=()=>new WalletSdkAdapter({reuseConnection:true,connect:connectResilientReadApi});
 async function readSecrets(){let text='';for await(const chunk of process.stdin){text+=chunk;if(text.length>65536)throw Error('INVALID_CREDENTIAL_INPUT');}try{return JSON.parse(text.replace(/^\uFEFF/,''));}catch{throw Error('INVALID_CREDENTIAL_INPUT');}}
 async function address(){try{return await readWalletAddress(root);}catch(e){if(e.code!=='WALLET_NOT_IMPORTED')throw e;return null;}}
 async function main(){
@@ -26,7 +28,7 @@ async function main(){
   finally{await rm(demoRoot,{recursive:true,force:true});}return;
  }
  if(command==='reconcile'){
-  const store=new Store(root),release=await store.acquire(),adapter=new WalletSdkAdapter();
+  const store=new Store(root),release=await store.acquire(),adapter=createAdapter();
   try{for(const row of await store.list())if(row.privateIntent&&['UNKNOWN','VERIFIED_PAYMENT_PENDING'].includes(row.status)){
    const result=await adapter.reconcile({intent:row.privateIntent,claim:row.privateClaim});
    if(result.settlementVerification==='FINALIZED_EXACT'&&['SETTLED','REFUNDED'].includes(result.kind))await store.update(row.id,r=>{r.observation=result;r.settlementVerification='FINALIZED_EXACT';r.status=result.kind==='REFUNDED'?'REFUNDED':r.output?'COMPLETE':'PAYMENT_REPORTED';});
@@ -35,16 +37,19 @@ async function main(){
  }
  if(command==='doctor'){
   let did=false;try{await access(resolve(root,'.local/vault/did-key.dpapi'));did=true;}catch{}
-  const imported=await address();emit({event:'installation',node:process.versions.node,sdk:'0.14.1',walletImported:Boolean(imported),didStored:did,didRequiredForCompute:false,totalBudgetFlop:null,minimumMultiplierPercent:110,taskMode:config.tasks.mode,airdrop:'UNVERIFIED'});
-  const adapter=new WalletSdkAdapter();try{const account=await adapter.account(imported??encodeAddress(new Uint8Array(32),42));emit({event:'network-verified',genesis:account.genesisHash,block:account.finalizedBlock,...(imported?{spendableFlop:formatFlop(account.spendableRaw)}:{}),writes:0});}finally{await adapter.closeConnection();}return;
+  const imported=await address();emit({event:'installation',node:process.versions.node,sdk:'0.16.0',walletImported:Boolean(imported),didStored:did,didRequiredForCompute:false,totalBudgetFlop:null,minimumMultiplierPercent:110,taskMode:config.tasks.mode,airdrop:'UNVERIFIED'});
+  const adapter=createAdapter();try{const account=await adapter.account(imported??encodeAddress(new Uint8Array(32),42));emit({event:'network-verified',genesis:account.genesisHash,block:account.finalizedBlock,...(imported?{spendableFlop:formatFlop(account.spendableRaw)}:{}),writes:0});}finally{await adapter.closeConnection();}return;
  }
  if(!['run','dry-run','discover'].includes(command))throw Error('UNKNOWN_COMMAND');
  let wallet;
  if(command==='run'){const secrets=await readSecrets();wallet=await loadWallet(root,secrets);secrets.walletPassword='';}
  else wallet={address:await address()??encodeAddress(new Uint8Array(32),42)};
  try{
-  if(command==='discover'){const adapter=new WalletSdkAdapter();try{emit({event:'discovery',candidate:await discover({adapter,root,config,address:wallet.address,emit}),writes:0});}finally{await adapter.closeConnection();}}
-  else await runAgent({root,config,wallet,dryRun:command==='dry-run',once:process.argv.includes('--once'),emit});
+  if(command==='discover'){const adapter=createAdapter();try{emit({event:'discovery',candidate:await discover({adapter,root,config,address:wallet.address,emit}),writes:0});}finally{await adapter.closeConnection();}}
+  else{
+   const adapter=createAdapter();
+   await runAgent({root,config,wallet,adapter,fundingAdapter:adapter,dryRun:command==='dry-run',once:process.argv.includes('--once'),emit});
+  }
  }finally{wallet.lock?.();}
 }
 main().catch(error=>{const code=error?.code??error?.message;emit({event:'stopped',reason:typeof code==='string'&&/^[A-Z][A-Z0-9_]{2,79}$/.test(code)?code:'LOCAL_OR_PROVIDER_FAILURE'});process.exitCode=1;});

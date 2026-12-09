@@ -17,7 +17,7 @@ export function verifyEndpointEvidence(proof,expected,identity){
 }
 const accountKey=value=>Buffer.from(decodeAddress(value)).toString('hex');
 const compareRaw=(a,b)=>a<b?-1:a>b?1:0;
-const safeReason=error=>new Set(['MODEL_IDENTITY_MISMATCH','NO_VERIFIED_OFFER','ENDPOINT_PROOF_INVALID','CAPACITY_UNAVAILABLE','OFFER_EXPIRED']).has(error?.message)?error.message:'PROVIDER_UNAVAILABLE';
+const safeReason=error=>new Set(['MODEL_IDENTITY_MISMATCH','NO_VERIFIED_OFFER','ENDPOINT_PROOF_INVALID','CAPACITY_UNAVAILABLE','OFFER_EXPIRED','BOOTSTRAP_PRICE_TOO_HIGH','WALLET_BUDGET_TOO_LOW']).has(error?.message)?error.message:'PROVIDER_UNAVAILABLE';
 export function normalizeDirectory(body,config){
  if(!Array.isArray(body?.data))throw Error('DIRECTORY_INVALID');
  const excluded=new Set((config.excludedMiners??[]).map(value=>{try{return accountKey(value);}catch{return '';}}));
@@ -34,10 +34,23 @@ export function normalizeDirectory(body,config){
    if(!seen.has(key)){seen.add(key);candidates.push({key,miner,model,endpoint,modelHash,precision});}
   }catch{}
  }
+ if(config.directoryRefreshUrl)return candidates;
  return candidates.sort((a,b)=>config.modelPreference.indexOf(a.model)-config.modelPreference.indexOf(b.model)||a.key.localeCompare(b.key));
 }
+export function mergeRecentDirectory(seed,body){
+ const identities=new Map(seed.data.map(r=>[r.model_slug,r.offer]));
+ const recent=(body.miners??[]).filter(r=>typeof r.address==='string'&&typeof r.endpoint==='string'&&Number(r.settled1h)>0&&Number(r.successRate24h)>=0.8).sort((a,b)=>Number(b.settled1h)-Number(a.settled1h));
+ const rows=[];for(const row of recent)for(const model of row.models??[]){const known=identities.get(model);if(known)rows.push({model_slug:model,endpoint:row.endpoint,offer:{...known,miner:row.address}});}
+ return {data:[...rows,...seed.data]};
+}
 async function getDirectory(config,root){
- if(config.directoryFile)return JSON.parse(await readFile(resolve(root,config.directoryFile),'utf8'));
+ if(config.directoryFile){
+  const seed=JSON.parse(await readFile(resolve(root,config.directoryFile),'utf8'));
+  if(config.directoryRefreshUrl){
+   try{const response=await fetch(config.directoryRefreshUrl,{redirect:'error',signal:AbortSignal.timeout(20000)});if(response.ok){const text=await response.text();if(Buffer.byteLength(text)<=2*1024*1024)return mergeRecentDirectory(seed,JSON.parse(text));}}catch{}
+  }
+  return seed;
+ }
  const response=await fetch(config.endpointDirectory,{redirect:'error',signal:AbortSignal.timeout(30000)});
  if(!response.ok)throw Error('DIRECTORY_UNAVAILABLE');
  const text=await response.text();if(Buffer.byteLength(text)>2*1024*1024)throw Error('DIRECTORY_TOO_LARGE');return JSON.parse(text);
@@ -64,7 +77,7 @@ export async function discover({adapter,config,root,address,emit=()=>{},dependen
  const directory=normalizeDirectory(await readDirectory(config,root),config).filter(row=>accountKey(row.miner)!==accountKey(address));
  if(!directory.length)throw Error('NO_ENDPOINT_CANDIDATES');
  const pool=directory.slice(0,config.discoveryCandidatesPerRound);
- emit({event:'price-scan-started',strategy:'lowest-verified-escrow',directoryCandidates:directory.length,pricedCandidates:pool.length,concurrency:4});
+ emit({event:'price-scan-started',strategy:'lowest-verified-escrow',directoryCandidates:directory.length,pricedCandidates:pool.length,concurrency:config.pricingConcurrency??4});
  const {api,sdk,view}=await adapter.connection();
  const identities=new Map(),terms=new Map(),capacities=new Map();
  const memo=(map,key,action)=>{if(!map.has(key))map.set(key,Promise.resolve().then(action));return map.get(key);};
@@ -75,7 +88,7 @@ export async function discover({adapter,config,root,address,emit=()=>{},dependen
   const tariff=BigInt(at.consts.computeChannel.unconsentedReservationTariff.toString());
   const maximum=BigInt(at.consts.computeChannel.maxUnconsentedSessionBlocks.toString());
   if(tariff<=0n||maximum<=0n)throw Error('CAPACITY_UNAVAILABLE');
-  const quotes=(await mapConcurrent(pool,4,async row=>{
+  const quotes=(await mapConcurrent(pool,config.pricingConcurrency??4,async row=>{
    try{
     const identityKey=row.model+'|'+row.modelHash+'|'+row.precision;
     const resolved=await memo(identities,identityKey,async()=>{
@@ -92,9 +105,12 @@ export async function discover({adapter,config,root,address,emit=()=>{},dependen
     const capacity=await memo(capacities,row.miner,()=>sdk.readMinerCapacity(api,row.miner,head));
     if(!capacity?.fits||capacity.rate<=0n)throw Error('CAPACITY_UNAVAILABLE');
     const forceMinimum=capacity.rate*duration*tariff;
-    const minimum=signed.offer.minEscrow>forceMinimum?signed.offer.minEscrow:forceMinimum;
+    let minimum=config.opening==='offer'?signed.offer.minEscrow:(signed.offer.minEscrow>forceMinimum?signed.offer.minEscrow:forceMinimum);
+    if(config.maximumMinimumRaw&&minimum>BigInt(config.maximumMinimumRaw))throw Error('BOOTSTRAP_PRICE_TOO_HIGH');
+    if(config.paymentFloorRaw&&minimum<BigInt(config.paymentFloorRaw))minimum=BigInt(config.paymentFloorRaw);
     const escrow=markupMinimum(minimum);
-    return {...row,identity,signed,measuredRoot:u8aToHex(identity.measuredRoot),decodePolicyHash:u8aToHex(identity.decodePolicyHash),minimumRaw:minimum.toString(),offerMinimumRaw:signed.offer.minEscrow.toString(),forceMinimumRaw:forceMinimum.toString(),escrowRaw:escrow.toString(),offerExpiry:signed.offer.expiry.toString(),offerSignature:u8aToHex(signed.minerSignature),enclaveKey:u8aToHex(signed.offer.enclaveKey)};
+    if(config.maximumEscrowRaw&&escrow>BigInt(config.maximumEscrowRaw))throw Error('WALLET_BUDGET_TOO_LOW');
+    return {...row,identity,signed,...(config.paymentFloorRaw?{paymentFloorRaw:config.paymentFloorRaw}:{}),measuredRoot:u8aToHex(identity.measuredRoot),decodePolicyHash:u8aToHex(identity.decodePolicyHash),minimumRaw:minimum.toString(),offerMinimumRaw:signed.offer.minEscrow.toString(),forceMinimumRaw:forceMinimum.toString(),escrowRaw:escrow.toString(),offerNonce:signed.offer.nonce.toString(),registryModel:identity.registryModel,registryVersion:identity.registryVersion,offerExpiry:signed.offer.expiry.toString(),offerSignature:u8aToHex(signed.minerSignature),enclaveKey:u8aToHex(signed.offer.enclaveKey)};
    }catch(error){emit({event:'candidate-unavailable',miner:row.miner,model:row.model,reason:safeReason(error)});return null;}
   })).filter(Boolean).sort((a,b)=>compareVerifiedQuotes(a,b,config.modelPreference));
   emit({event:'price-comparison',strategy:'lowest-verified-escrow',directoryCandidates:directory.length,pricedCandidates:pool.length,verifiedQuotes:quotes.length,scope:'configured-directory-round'});
@@ -108,7 +124,7 @@ export async function discover({adapter,config,root,address,emit=()=>{},dependen
     const latestBlock=BigInt((await api.rpc.chain.getHeader(latestHead)).number.toString());
     if(BigInt(quote.offerExpiry)<=latestBlock)throw Error('OFFER_EXPIRED');
     const {identity,signed,...candidate}=quote;
-    return {...candidate,verifiedAt:new Date().toISOString(),endpointAuthorization:'signed-enclave-proof-bound-to-miner-signed-offer',opening:'force',rewardEligibility:'UNVERIFIED',selection:{strategy:'lowest-verified-escrow',directoryCandidates:directory.length,pricedCandidates:pool.length,verifiedQuotes:quotes.length,scope:'configured-directory-round'}};
+    return {...candidate,backendModelName:proof?.model_identity?.backend_model_name,verifiedAt:new Date().toISOString(),endpointAuthorization:'signed-enclave-proof-bound-to-miner-signed-offer',opening:config.opening??'force',rewardEligibility:'UNVERIFIED',selection:{strategy:'lowest-verified-escrow',directoryCandidates:directory.length,pricedCandidates:pool.length,verifiedQuotes:quotes.length,scope:'configured-directory-round'}};
    }catch(error){emit({event:'candidate-unavailable',miner:quote.miner,model:quote.model,reason:safeReason(error)});}
   }
   throw Error('NO_VERIFIED_SERVING_MINER');

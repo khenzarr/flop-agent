@@ -69,3 +69,15 @@ test('same miner slug and endpoint with different hash or precision are distinct
  const rows=normalizeDirectory({data:[item,{...item,offer:{...item.offer,modelHash:'0x'+'55'.repeat(32)}},{...item,offer:{...item.offer,precision:1}}]},{modelPreference:['model/first']});
  assert.equal(rows.length,3);
 });
+
+
+test('bootstrap rejects an expensive chain floor and applies the configured starter payment floor',async()=>{
+ const h=fixture([{minimum:1n,rate:20n},{minimum:40n},{minimum:150n}]);
+ h.config.maximumMinimumRaw='100';h.config.paymentFloorRaw='100';
+ const row=await h.run();assert.equal(row.miner,h.records[1].miner);assert.equal(row.escrowRaw,'110');assert.equal(row.paymentFloorRaw,'100');
+ assert.ok(h.emit.some(e=>e.reason==='BOOTSTRAP_PRICE_TOO_HIGH'));
+});
+
+test('offer opening prices the consented minimum without the unrelated unconsented reservation tariff',async()=>{
+ const h=fixture([{minimum:100n,rate:10000n},{minimum:200n,rate:1n}]);h.config.opening='offer';const r=await h.run();assert.equal(r.miner,h.records[0].miner);assert.equal(r.escrowRaw,'110');assert.equal(r.opening,'offer');
+});

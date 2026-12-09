@@ -8,6 +8,7 @@ const queues=new Map();
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const decimal=/^(0|[1-9][0-9]*)$/;
 const failure=code=>Object.assign(new Error(code),{code});
+const balanceFailure=error=>{const code=error?.code??error?.message;return {ready:false,reason:'FAUCET_BALANCE_UNAVAILABLE',...(['WALLET_RUNTIME_UNSUPPORTED','NETWORK_IDENTITY_UNVERIFIED','WALLET_NETWORK_UNAVAILABLE','WALLET_SDK_PIN_MISMATCH'].includes(code)?{causeCode:code}:{})};};
 const time=value=>typeof value==='string'&&Number.isFinite(Date.parse(value))?Date.parse(value):null;
 function retryMilliseconds(value,now){
  if(typeof value!=='string')return 0;
@@ -85,7 +86,7 @@ export class AutoFaucet {
   const pending=previous.catch(()=>{}).then(()=>this._ensure(options));queues.set(this.path,pending);
   try{return await pending;}finally{if(queues.get(this.path)===pending)queues.delete(this.path);}
  }
- async _ensure({wallet,requiredRaw,adapter,signal}){
+ async _ensure({wallet,requiredRaw,adapter,signal,claimWhenEligible=false}){
   if(!wallet||typeof wallet.address!=='string'||!decimal.test(String(requiredRaw??'')))throw failure('FAUCET_REQUEST_INVALID');
   const required=BigInt(requiredRaw);let address;
   try{const key=decodeAddress(wallet.address);if(key.length!==32)throw Error();address=encodeAddress(key,42);}catch{throw failure('FAUCET_REQUEST_INVALID');}
@@ -96,10 +97,11 @@ export class AutoFaucet {
    if(!decimal.test(balance?.spendableRaw??''))throw failure('FAUCET_BALANCE_UNAVAILABLE');
    return BigInt(balance.spendableRaw);
   };
-  let available;
-  try{available=await getBalance();}catch{return {ready:false,reason:'FAUCET_BALANCE_UNAVAILABLE'};}
+  let available=0n;
+  // An eligibility claim does not spend wallet funds and must not depend on an unrelated RPC read.
+  if(!claimWhenEligible)try{available=await getBalance();}catch(error){return balanceFailure(error);}
   // Sufficient finalized spendable funds never need a faucet call or wallet signature.
-  if(available>=required)return {ready:true};
+  if(available>=required&&!claimWhenEligible)return {ready:true};
   if(this.config.enabled!==true)return {ready:false,reason:'FAUCET_DISABLED'};
   const state=await this._read(),account=state.accounts[address]??={lastNonce:'0',nextCheckAt:null,active:null};
   const now=this.now(),interval=this.config.minCheckIntervalSeconds*1000;
@@ -110,7 +112,7 @@ export class AutoFaucet {
    const result={ready:false,reason,nextCheckAt:account.nextCheckAt,...attentionFields()};
    this.emit({event:'faucet-waiting',reason,nextCheckAt:result.nextCheckAt,...attentionFields()});return result;
   };
-  if(time(account.nextCheckAt)>now)return {ready:false,reason:account.lastReason??'FAUCET_COOLDOWN',nextCheckAt:account.nextCheckAt,...attentionFields()};
+  if(time(account.nextCheckAt)>now)return {ready:false,reason:account.lastReason??'FAUCET_COOLDOWN',...(Number.isSafeInteger(account.active?.lastResult?.httpStatus)?{httpStatus:account.active.lastResult.httpStatus}:{}),nextCheckAt:account.nextCheckAt,...attentionFields()};
   if(stopped())return {ready:false,reason:'AGENT_STOPPED'};
   let limits;
   try{
@@ -124,6 +126,7 @@ export class AutoFaucet {
   const lane=limits.faucet?.agent,cooldown=positiveWhole(lane?.cooldownSeconds);
   if(!cooldown||!positiveWhole(lane?.grantFlop)||!positiveWhole(lane?.refillFlop)||!positiveWhole(lane?.rolling24HourCapFlop))return wait('FAUCET_LIMITS_INVALID');
   account.cooldownSeconds=cooldown;
+  this.policy={refillRaw:(BigInt(lane.refillFlop)*10n**18n).toString(),cooldownSeconds:cooldown};
   if(limits.signingHeld===true||limits.faucet?.status!=='open'||limits.faucet?.funded===false||limits.claimService?.indexerReady===false)return wait('FAUCET_UNAVAILABLE');
   const shared=limits.faucet?.dailyCap;
   if(shared&&String(shared.remainingFlop)==='0')return wait('FAUCET_SHARED_CAP',Math.max(now+interval,time(shared.nextFreeAt)??0));
@@ -168,7 +171,8 @@ export class AutoFaucet {
   const outcome=['accepted','refused','unavailable','unknown'].includes(result?.outcome)?result.outcome:'unknown';
   active.lastResult={outcome,...(/^0x[0-9a-f]{64}$/i.test(result?.txHash??'')?{txHash:result.txHash}:{}),
    ...(['included','finalized'].includes(result?.transferStatus)?{reportedTransferStatus:result.transferStatus}:{}),
-   ...(Number.isSafeInteger(result?.status)?{httpStatus:result.status}:{})};
+   ...(Number.isSafeInteger(result?.status)?{httpStatus:result.status}:{}),
+   ...(/^[a-z][a-z0-9_]{1,79}$/.test(result?.reason??'')?{reason:result.reason}:{})};
   let next=now+interval,reason;
   for(const hint of [result?.nextEligibleAt,result?.nextFreeAt])next=Math.max(next,time(hint)??0);
   if(Number.isFinite(result?.retryAfterSeconds)&&result.retryAfterSeconds>=0)next=Math.max(next,now+result.retryAfterSeconds*1000);
@@ -181,6 +185,7 @@ export class AutoFaucet {
    if(account.lastAcceptedNonce!==active.nonce){account.lastAcceptedAt=new Date(now).toISOString();account.lastAcceptedNonce=active.nonce;}
    if(active.status==='ACCEPTED_FINALIZED')next=Math.max(next,time(account.lastAcceptedAt)+cooldown*1000);
    reason='FAUCET_FUNDS_BELOW_REQUIRED';
+   this.emit({event:'faucet-claim-accepted',txHash:result.txHash,transferStatus:result.transferStatus,nextCheckAt:new Date(next).toISOString()});
   }else if(outcome==='refused'||outcome==='unavailable'){
    const definitiveUnpaid=['transfer_failed','transfer_preparation_failed'].includes(result.reason);
    active.status=unresolved&&!definitiveUnpaid?'UNKNOWN':'REFUSED';
@@ -197,9 +202,9 @@ export class AutoFaucet {
   account.nextCheckAt=new Date(next).toISOString();account.lastReason=reason;
   await this._save(state);
   // Funding acceptance alone says nothing about available spending funds.
-  try{available=await getBalance();}catch{return {ready:false,reason:'FAUCET_BALANCE_UNAVAILABLE',nextCheckAt:account.nextCheckAt};}
-  if(available>=required){this.emit({event:'faucet-balance-ready'});return {ready:true};}
-  this.emit({event:'faucet-waiting',reason,nextCheckAt:account.nextCheckAt,...attentionFields()});
-  return {ready:false,reason,nextCheckAt:account.nextCheckAt,...attentionFields()};
+  try{available=await getBalance();}catch(error){return {...balanceFailure(error),outcome,nextCheckAt:account.nextCheckAt};}
+  if(available>=required){this.emit({event:'faucet-balance-ready',outcome,...(result?.txHash?{txHash:result.txHash}:{})});return {ready:true,outcome,nextCheckAt:account.nextCheckAt};}
+  this.emit({event:'faucet-waiting',reason,...(Number.isSafeInteger(result?.status)?{httpStatus:result.status}:{}),nextCheckAt:account.nextCheckAt,...attentionFields()});
+  return {ready:false,reason,...(Number.isSafeInteger(result?.status)?{httpStatus:result.status}:{}),nextCheckAt:account.nextCheckAt,...attentionFields()};
  }
 }

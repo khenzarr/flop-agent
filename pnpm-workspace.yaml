@@ -1,2 +1,2 @@
 minimumReleaseAgeExclude:
-  - '@flop-labs/sdk@0.14.1'
+  - '@flop-labs/sdk@0.14.1 || 0.16.0'

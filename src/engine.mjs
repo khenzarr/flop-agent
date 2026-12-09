@@ -7,6 +7,8 @@ import {discover} from './discovery.mjs';
 import {WalletSdkAdapter} from './protocol/wallet-sdk.mjs';
 import {createHeadlessSigner} from './session.mjs';
 import {AutoFaucet} from './faucet.mjs';
+import {bootstrapPhase,bootstrapDiscoveryConfig} from './bootstrap.mjs';
+import {continuousSettings,pendingMiners,startMaintenance} from './maintenance.mjs';
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 export const formatFlop=raw=>{const n=BigInt(raw),fraction=(n%10n**18n).toString().padStart(18,'0').replace(/0+$/,'');return (n/10n**18n).toString()+(fraction?'.'+fraction:'');};
 export function validateConfig(c){
@@ -15,11 +17,18 @@ export function validateConfig(c){
  for(const key of ['intervalSeconds','retrySeconds','discoveryCandidatesPerRound'])if(!Number.isSafeInteger(c[key])||c[key]<1)throw Error('CONFIG_INVALID');
  for(const key of ['officialOffers','endpointDirectory']){const u=new URL(c[key]);if(u.protocol!=='https:'||u.username||u.password)throw Error('CONFIG_URL_INVALID');}
  if(c.faucet!==undefined&&(typeof c.faucet!=='object'||c.faucet===null||typeof c.faucet.enabled!=='boolean'))throw Error('FAUCET_CONFIG_INVALID');
+ if(c.bootstrap?.enabled){
+  const b=c.bootstrap;
+  for(const key of ['preferredBalanceRaw','minimumEscrowRaw','maximumMinimumRaw'])if(typeof b[key]!=='string'||!/^([1-9][0-9]*)$/.test(b[key]))throw Error('BOOTSTRAP_CONFIG_INVALID');
+  for(const key of ['channelDurationSeconds','discoveryCandidatesPerRound'])if(b[key]!==undefined&&(!Number.isSafeInteger(b[key])||b[key]<1))throw Error('BOOTSTRAP_CONFIG_INVALID');
+  if(typeof b.directoryFile!=='string'||!b.directoryFile||!Array.isArray(b.modelPreference)||!b.modelPreference.length||BigInt(b.minimumEscrowRaw)>BigInt(b.maximumMinimumRaw))throw Error('BOOTSTRAP_CONFIG_INVALID');
+ }
+ continuousSettings(c);
  return c;
 }
-export async function executeRecorded({store,candidate,task,session}){
- const id=randomUUID();await store.write({id,createdAt:new Date().toISOString(),status:'PREPARING',candidate,task,journal:[],rewardEligibility:'UNVERIFIED'});
- const hooks={
+export async function executeRecorded({store,candidate,task,session,paymentAddress}){
+ const id=randomUUID();await store.write({id,createdAt:new Date().toISOString(),status:'PREPARING',candidate,task,...(paymentAddress?{paymentAddress}:{}),journal:[],rewardEligibility:'UNVERIFIED'});
+ const hooks={id,
   saveIntent:async intent=>store.update(id,r=>{r.privateIntent=intent;}),
   beforeWrite:async(kind,data={})=>store.update(id,r=>{r.journal.push({kind,at:new Date().toISOString(),...data});r.status=kind==='wallet-sign'?'SIGNING':'RUNNING';}),
   saveVerified:async(receipt,claim,reply)=>store.update(id,r=>{r.privateReceipt=receipt;r.privateClaim=claim;if(reply!==undefined)r.output=reply;r.status='VERIFIED_PAYMENT_PENDING';}),
@@ -30,23 +39,32 @@ export async function executeRecorded({store,candidate,task,session}){
  }catch(error){
   await store.update(id,r=>{r.status=r.journal.some(j=>['chain-submit','miner-post'].includes(j.kind))?'UNKNOWN':'FAILED_NO_SEND';const code=error?.code??error?.message;r.errorCode=typeof code==='string'&&/^[A-Z][A-Z0-9_]{2,79}$/.test(code)?code:'SESSION_UNCONFIRMED';if(r.status==='FAILED_NO_SEND'&&['MINIMUM_CHANGED_RESELECT','IDENTITY_CHANGED_RESELECT','OFFER_EXPIRED_RESELECT'].includes(code))r.status='RESELECT';
   if(r.status==='FAILED_NO_SEND'&&code==='WALLET_BALANCE_INSUFFICIENT'&&/^[1-9][0-9]*$/.test(error?.requiredRaw??'')){
-   r.status='WAITING_FUNDS';r.requiredRaw=error.requiredRaw;
+   r.status='WAITING_FUNDS';r.requiredRaw=error.requiredRaw;if(/^(0|[1-9][0-9]*)$/.test(error.spendableRaw??''))r.spendableRaw=error.spendableRaw;
   }
+  const diagnostic=error?.diagnostics?.failure;
+  if(diagnostic&&/^[a-z_]{1,40}$/i.test(diagnostic.stage??'')&&/^[a-z0-9_]{1,80}$/i.test(diagnostic.code??''))r.sessionFailure={stage:diagnostic.stage,code:diagnostic.code};
   r.finishedAt=new Date().toISOString();});
  }
  return store.read(id);
 }
-export async function runAgent({root,config,wallet,dryRun=false,once=false,emit=()=>{},adapter=new WalletSdkAdapter(),discoverMiner=discover,createTask=randomTask,faucet}){
- validateConfig(config);const store=new Store(root);
+export async function runAgent({root,config,wallet,dryRun=false,once=false,emit=()=>{},adapter=new WalletSdkAdapter(),discoverMiner=discover,createTask=randomTask,faucet,fundingAdapter=adapter}){
+ validateConfig(config);const store=new Store(root),continuous=continuousSettings(config);
  const funding=faucet??new AutoFaucet({root,config:config.faucet,emit});
  const release=await store.acquire();
  const fundingAbort=new AbortController();
- let fundingPauseUntil=0;
+ let fundingPauseUntil=0,pendingFundingRaw=null,pendingFundingId=null;
+ let bootstrapCheck=!dryRun&&config.faucet?.enabled===true&&typeof fundingAdapter.account==='function';
+ let maintenance;
  let stopping=false,abortRequested=false,cancelActive=null,watcher;const stop=()=>{stopping=true;if(!cancelActive)fundingAbort.abort();emit({event:'stopping-after-current-session'});};
  process.on('SIGINT',stop);process.on('SIGTERM',stop);
  const stopPath=resolve(root,'.local','stop'),stopNowPath=resolve(root,'.local','stop-now');
  try{
   await quarantineInterrupted(store);
+  if(!dryRun&&continuous)maintenance=startMaintenance({store,adapter,funding,fundingAdapter,wallet,signal:fundingAbort.signal,intervalSeconds:continuous.checkSeconds,emit});
+  if(!dryRun){
+   const prior=(await store.list()).filter(r=>r.status==='WAITING_FUNDS'&&r.paymentAddress===wallet.address&&/^[1-9][0-9]*$/.test(r.requiredRaw??'')).at(-1);
+   if(prior){pendingFundingRaw=prior.requiredRaw;pendingFundingId=prior.id;bootstrapCheck=false;}
+  }
   for(const path of [stopPath,stopNowPath])try{await unlink(path);}catch(e){if(e.code!=='ENOENT')throw e;}
   watcher=setInterval(()=>{
    access(stopPath).then(()=>{stopping=true;if(!cancelActive)fundingAbort.abort();}).catch(()=>{});
@@ -58,54 +76,109 @@ export async function runAgent({root,config,wallet,dryRun=false,once=false,emit=
    if(fundingPauseUntil>Date.now()){await wait(fundingPauseUntil-Date.now());if(stopping)break;}
    try{await access(stopPath);break;}catch{}
    try{
-    const candidate=await discoverMiner({adapter,config,root,address:wallet.address,emit});
+    if(bootstrapCheck){
+     emit({event:'checking-initial-funds'});
+     const balance=await fundingAdapter.account(wallet.address);bootstrapCheck=false;
+     if(BigInt(balance.spendableRaw)===0n){pendingFundingRaw='1';emit({event:'initial-funding-required'});}
+    }
+    let routingPhase='preferred',discoveryConfig=config;
+    if(continuous&&!dryRun){
+     const balance=await fundingAdapter.account(wallet.address),records=await store.list();
+     const maximum=BigInt(balance.spendableRaw)-BigInt(continuous.reserveRaw);
+     if(maximum<=0n){emit({event:'purchase-awaiting-refill'});if(once)break;await wait(continuous.checkSeconds*1000);continue;}
+     routingPhase='continuous';
+     discoveryConfig={...config,opening:'offer',directoryFile:continuous.directoryFile,modelPreference:config.bootstrap?.modelPreference??config.modelPreference,channelDurationSeconds:continuous.channelDurationSeconds??600,discoveryCandidatesPerRound:continuous.discoveryCandidatesPerRound??12,pricingConcurrency:2,directoryRefreshUrl:continuous.directoryRefreshUrl,maximumEscrowRaw:maximum.toString(),paymentFloorRaw:config.bootstrap?.minimumEscrowRaw,excludedMiners:[...(config.excludedMiners??[]),...pendingMiners(records,wallet.address)]};
+     pendingFundingRaw=null;pendingFundingId=null;
+    }
+    if(config.bootstrap?.enabled&&!continuous){
+     const balance=await fundingAdapter.account(wallet.address),records=await store.list();
+     routingPhase=bootstrapPhase({config,records,address:wallet.address,spendableRaw:balance.spendableRaw});
+     emit({event:'routing-phase',phase:routingPhase,spendableFlop:formatFlop(balance.spendableRaw)});
+     if(routingPhase==='bootstrap-pending'){
+      emit({event:'bootstrap-payment-unconfirmed'});if(once)break;await wait(config.faucet?.minCheckIntervalSeconds*1000||300000);continue;
+     }
+     if(routingPhase==='wait-refill'){pendingFundingRaw=config.bootstrap.preferredBalanceRaw;pendingFundingId=null;}
+     else if(routingPhase==='bootstrap'){
+      discoveryConfig=bootstrapDiscoveryConfig(config);
+      if(pendingFundingId){
+       const prior=records.find(r=>r.id===pendingFundingId);
+       if(prior?.candidate?.routingPhase!=='bootstrap'){
+        await store.update(pendingFundingId,r=>{r.status='RESELECT_BOOTSTRAP';});pendingFundingRaw=null;pendingFundingId=null;
+       }
+      }
+      if(BigInt(balance.spendableRaw)===0n)pendingFundingRaw='1';
+     }
+    }
+    if(pendingFundingRaw!==null){
+     const supplied=await funding.ensureFunds({wallet,requiredRaw:pendingFundingRaw,adapter:fundingAdapter,signal:fundingAbort.signal});
+     if(supplied.ready){
+      if(pendingFundingId)await store.update(pendingFundingId,r=>{r.status='RESELECT_AFTER_FUNDING';});
+      emit({event:'funds-ready-reselecting',...(pendingFundingId?{id:pendingFundingId}:{})});
+      pendingFundingRaw=null;pendingFundingId=null;fundingPauseUntil=0;
+      if(config.bootstrap?.enabled)continue;
+     }else{
+      const next=Date.parse(supplied.nextCheckAt??'');
+      fundingPauseUntil=Number.isFinite(next)&&next>Date.now()?next:Date.now()+Math.max(config.retrySeconds,config.faucet?.minCheckIntervalSeconds??300)*1000;
+      emit({event:'waiting-for-funds',reason:supplied.reason,...(supplied.causeCode?{causeCode:supplied.causeCode}:{}),...(Number.isSafeInteger(supplied.httpStatus)?{httpStatus:supplied.httpStatus}:{}),nextCheckAt:new Date(fundingPauseUntil).toISOString()});
+      if(once||stopping)break;
+      continue;
+     }
+    }
+    const found=await discoverMiner({adapter,config:discoveryConfig,root,address:wallet.address,emit});
+    const candidate=(config.bootstrap?.enabled||continuous)?{...found,routingPhase}:found;
     if(stopping)break;
     const task=config.tasks?.queueFile?await queuedTask(root,config.tasks.queueFile,store):createTask();
     if(!task){emit({event:'queue-complete'});break;}
     emit({event:'candidate-selected',miner:candidate.miner,endpoint:candidate.endpoint,model:candidate.model,escrowFlop:formatFlop(candidate.escrowRaw),task:task.kind,mode:dryRun?'dry-run':'live',...(candidate.selection?{selection:candidate.selection}:{})});
     if(dryRun){emit({event:'dry-run-complete',writes:0});if(once)break;}
     else{
-     const result=await executeRecorded({store,candidate,task,session:async hooks=>{
+     const result=await executeRecorded({store,candidate,task,paymentAddress:wallet.address,session:async hooks=>{
       const lease=await adapter.connection();let prepared;
       const cancel=async()=>{abortRequested=true;await prepared?.dispose();};cancelActive=cancel;
       try{
        const signPayload=createHeadlessSigner(lease.api,wallet);
-       prepared=await adapter.prepare({address:wallet.address,miner:candidate.miner,endpoint:candidate.endpoint,model:candidate.model,prompt:task.prompt,maxDurationSeconds:config.channelDurationSeconds,maxCostRaw:candidate.escrowRaw,maxFeeRaw:'0'}, {...hooks,signPayload});
+       prepared=await adapter.prepare({address:wallet.address,miner:candidate.miner,endpoint:candidate.endpoint,model:candidate.model,prompt:task.prompt,maxDurationSeconds:discoveryConfig.channelDurationSeconds,maxCostRaw:candidate.escrowRaw,maxFeeRaw:'0',opening:candidate.opening,indexerUrl:discoveryConfig.officialOffers,offerSignature:candidate.offerSignature,offerNonce:candidate.offerNonce}, {...hooks,signPayload});
        if(abortRequested||stopping)throw Error('WALLET_EXECUTION_STOPPED');
+       if(continuous){
+        await store.update(hooks.id,r=>{r.openingFeeEstimateRaw=prepared.plan.feeEstimateRaw??'0';});
+        const balance=await fundingAdapter.account(wallet.address);
+        const required=BigInt(candidate.escrowRaw)+BigInt(prepared.plan.feeEstimateRaw??'0')+BigInt(continuous.reserveRaw);
+        if(BigInt(balance.spendableRaw)<required)throw Object.assign(Error('WALLET_BALANCE_INSUFFICIENT'),{requiredRaw:required.toString(),spendableRaw:balance.spendableRaw});
+       }
        for(const field of ['modelHash','measuredRoot','decodePolicyHash'])if(prepared.plan[field]?.toLowerCase()!==candidate[field]?.toLowerCase())throw Error('IDENTITY_CHANGED_RESELECT');
        if(prepared.plan.precision!==candidate.precision||prepared.plan.miner!==candidate.miner||prepared.plan.endpoint!==candidate.endpoint)throw Error('IDENTITY_CHANGED_RESELECT');
-       const minimum=BigInt(prepared.plan.minimumEscrowRaw)>BigInt(candidate.offerMinimumRaw)?BigInt(prepared.plan.minimumEscrowRaw):BigInt(candidate.offerMinimumRaw);
+       let minimum=BigInt(prepared.plan.minimumEscrowRaw)>BigInt(candidate.offerMinimumRaw)?BigInt(prepared.plan.minimumEscrowRaw):BigInt(candidate.offerMinimumRaw);
+       if(candidate.paymentFloorRaw&&minimum<BigInt(candidate.paymentFloorRaw))minimum=BigInt(candidate.paymentFloorRaw);
        if((minimum*110n+99n)/100n!==BigInt(candidate.escrowRaw))throw Error('MINIMUM_CHANGED_RESELECT');
        const head=await lease.api.rpc.chain.getFinalizedHead(),header=await lease.api.rpc.chain.getHeader(head);
        if(BigInt(header.number.toString())>=BigInt(candidate.offerExpiry))throw Error('OFFER_EXPIRED_RESELECT');
        return await prepared.execute();
       }finally{if(cancelActive===cancel)cancelActive=null;try{await prepared?.dispose();}finally{await lease.api.disconnect();}}
      }});
+     if(result.status==='WAITING_FUNDS'&&['bootstrap','continuous'].includes(candidate.routingPhase)&&result.spendableRaw!==undefined&&BigInt(result.spendableRaw)>=BigInt(candidate.escrowRaw)){
+      result.status='WAITING_FEES';await store.update(result.id,r=>{r.status='WAITING_FEES';});
+     }
      emit({event:'job-finished',id:result.id,status:result.status,outputCorrect:result.assessment?.correct??null,finality:result.settlementVerification??'UNVERIFIED'});
+     if(result.status==='WAITING_FEES'){
+      emit({event:'waiting-for-opening-fee',requiredFlop:formatFlop(result.requiredRaw),spendableFlop:formatFlop(result.spendableRaw)});
+      if(once||stopping)break;await wait(Math.max(config.retrySeconds,60)*1000);continue;
+     }
      if(result.status==='WAITING_FUNDS'){
       if(stopping)break;
-      const supplied=await funding.ensureFunds({wallet,requiredRaw:result.requiredRaw,adapter,signal:fundingAbort.signal});
-      if(supplied.ready){
-       await store.update(result.id,r=>{r.status='RESELECT_AFTER_FUNDING';});
-       emit({event:'funds-ready-reselecting',id:result.id});
-       continue; // Fresh terms, minimum, identity and unsigned nonce after funding.
-      }
-      const next=Date.parse(supplied.nextCheckAt??'');
-      fundingPauseUntil=Number.isFinite(next)&&next>Date.now()?next:Date.now()+Math.max(config.retrySeconds,config.faucet?.minCheckIntervalSeconds??300)*1000;
-      emit({event:'waiting-for-funds',reason:supplied.reason,nextCheckAt:new Date(fundingPauseUntil).toISOString()});
-      if(once)break;
+      pendingFundingRaw=result.requiredRaw;pendingFundingId=result.id;
+      // Retry funding before another discovery round, including after restart.
       continue;
      }
     }
     if(once||stopping)break;
-    await wait(config.intervalSeconds*1000);
+    if(!continuous)await wait(config.intervalSeconds*1000);
    }catch(error){const code=error?.code??error?.message;emit({event:'waiting',reason:typeof code==='string'&&/^[A-Z_]+$/.test(code)?code:'PROVIDER_UNAVAILABLE'});if(once)throw Error('ROUND_NOT_READY');await wait(config.retrySeconds*1000);}
   }
- }finally{clearInterval(watcher);process.removeListener('SIGINT',stop);process.removeListener('SIGTERM',stop);try{await adapter.closeConnection();}finally{await release();}}
+ }finally{fundingAbort.abort();await maintenance?.stop();clearInterval(watcher);process.removeListener('SIGINT',stop);process.removeListener('SIGTERM',stop);try{await adapter.closeConnection();}finally{try{if(fundingAdapter!==adapter)await fundingAdapter.closeConnection();}finally{await release();}}}
 }
 async function queuedTask(root,file,store){
  const tasks=JSON.parse(await readFile(resolve(root,file),'utf8'));if(!Array.isArray(tasks))throw Error('TASK_QUEUE_INVALID');
- const used=new Set((await store.list()).filter(r=>!['WAITING_FUNDS','RESELECT_AFTER_FUNDING','RESELECT'].includes(r.status)).map(r=>r.task.id));
+ const used=new Set((await store.list()).filter(r=>!['WAITING_FUNDS','RESELECT_AFTER_FUNDING','RESELECT','RESELECT_BOOTSTRAP','WAITING_FEES'].includes(r.status)).map(r=>r.task.id));
  for(const t of tasks){if(typeof t.id!=='string'||typeof t.prompt!=='string'||!t.prompt.trim())throw Error('TASK_QUEUE_INVALID');if(!used.has(t.id))return {...t,kind:'user-task'};}
  return null;
 }

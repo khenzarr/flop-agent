@@ -1,0 +1,40 @@
+[Unit]
+Description=FLOP DID wallet agent
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=flop-agent
+Group=flop-agent
+WorkingDirectory=/opt/flop-agent/app
+Environment=FLOP_AGENT_CONFIG=/opt/flop-agent/app/.local/config-did-target.json
+LoadCredentialEncrypted=wallet-password:/etc/credstore.encrypted/flop-agent-wallet-password
+ExecStart=/opt/flop-agent/runtime/bin/node /opt/flop-agent/app/scripts/run-service.mjs run
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=180
+KillMode=mixed
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/flop-agent/app/.local
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=1G
+CPUQuota=100%
+Nice=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=flop-agent
+
+[Install]
+WantedBy=multi-user.target

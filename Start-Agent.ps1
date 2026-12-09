@@ -19,6 +19,11 @@ $securePassword = $null
 Push-Location $projectRoot
 try {
     if ($Mode -eq 'run') {
+        $migrationPath = Join-Path $projectRoot '.local\vps-migration.json'
+        if (Test-Path -LiteralPath $migrationPath) {
+            $migration = Get-Content -LiteralPath $migrationPath -Raw | ConvertFrom-Json
+            if ($migration.active -eq $true) { throw 'This wallet is running on the VPS. Stop the VPS service before enabling a local runner.' }
+        }
         if ($env:OS -ne 'Windows_NT') { throw 'The unattended wallet vault requires Windows.' }
         $passwordPath = Join-Path $projectRoot '.local\vault\wallet-password.dpapi'
         if (-not (Test-Path -LiteralPath $passwordPath)) { throw 'Import your encrypted wallet with scripts\Import-Wallet.ps1 first.' }

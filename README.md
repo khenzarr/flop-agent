@@ -2,11 +2,11 @@
 
 A standalone Windows agent that discovers serving miners, runs test tasks and records verified inference payments on FLOP Testnet. Import your encrypted wallet once, then start it from PowerShell.
 
-[Quick start in Turkish](QUICKSTART.tr.md) · [Configuration](config.json) · [Official FLOP docs](https://docs.flop.network/docs/agent-integration)
+[Quick start in Turkish](QUICKSTART.tr.md) · [Linux VPS service](docs/VPS.md) · [Configuration](config.json) · [Official FLOP docs](https://docs.flop.network/docs/agent-integration)
 
 ![FLOP Agent workflow: discover, verify, price, run and record](docs/images/workflow.svg)
 
-> Current scope: Windows PowerShell 5.1/7, Node.js 22+, SDK 0.14.1. This repository passed 120 tests and live read-only discovery. 
+> Current scope: Windows PowerShell 5.1/7, Node.js 22+, SDK 0.16.0 and a dedicated Linux VPS service. Signed-offer sessions and exact finalized settlement have been verified on Testnet. Miner availability and faucet acceptance remain external dependencies.
 
 ## What it does
 
@@ -118,7 +118,7 @@ Discovery can POST an unfunded random challenge to /session/info-proof. That is 
 
 ## Automatic balance refill
 
-Automatic faucet refill is enabled in config.json. It runs only after unsigned preparation establishes that the wallet lacks the exact escrow plus estimated chain fee; frozen funds and the account reserve are already excluded.
+Automatic faucet refill is enabled in config.json. An empty wallet requests its starter before miner discovery. Later, unsigned preparation identifies the exact escrow plus estimated chain fee required; frozen funds and the account reserve are already excluded. Funding waits are retried directly, without another miner scan. Saved waits are tied to the paying account and resumed after restart.
 
 The agent checks the official faucet identity and live limits, then signs the supported agent claim locally. It persists the nonce and exact signature before transmission. An unknown or pending reply is checked using the same request identity; it never allocates a fresh claim just because a response was lost.
 
@@ -174,6 +174,10 @@ The agent saves private recovery intent and journals each write before submissio
 
 A model can give the wrong format while payment still settles. A saved answer alone does not establish finalized payment.
 
+## RPC connectivity
+
+The runner, doctor, discovery and reconciliation commands share a genesis-verified HTTP RPC pool: PublicNode first, with the official Testnet endpoint as a fallback. Temporary read failures and rate limits can switch providers with backoff. Signed transactions are broadcast once; the agent then follows their exact hash in finalized blocks, including when the submission response is lost. An uncertain payment stays recorded for reconciliation.
+
 ## Step 8 — Start continuous operation
 
 ~~~powershell
@@ -182,12 +186,16 @@ A model can give the wrong format while payment still settles. A saved answer al
 
 Keep PowerShell running. It selects miners, generates tasks and processes jobs serially. Default task families are arithmetic, sorting, unit conversion and structured extraction.
 
+Continuous operation has no faucet-based spending cadence or extra delay between completed jobs. It selects the next affordable offer immediately; faucet eligibility checks run independently. A saved pacing timestamp from an older version no longer pauses purchases.
+
+In continuous mode, purchases use the exact inspected signed offer. The miner has already consented to these terms, so opening does not wait for a separate force acknowledgement. The agent persists the expected channel before signing and refuses a changed offer before broadcasting; it does not fall back to a force-open.
+
 | Setting | Default behavior |
 | --- | --- |
 | Total spending | No application cap |
 | Per-job amount | ceil(max(offer minimum, chain minimum) × 110 / 100) |
 | Concurrency | One serial wallet job |
-| Delay after a round | 15 seconds |
+| Delay after a round | None in continuous mode; 15 seconds in standard mode |
 | Retry delay when no suitable candidate is ready | 30 seconds |
 | Funding wait | Server eligibility / cooldown; at least the configured faucet backoff |
 | Miner selection | Lowest verified escrow across the configured pool (up to 100 candidates) |
@@ -196,6 +204,23 @@ Keep PowerShell running. It selects miners, generates tasks and processes jobs s
 | Airdrop accounting | Not estimated; eligibility stays UNVERIFIED |
 
 Review [config.json](config.json) for model preferences, delays and exclusions. The funding account itself is excluded as a miner. Add other miners you control to excludedMiners.
+
+### Enable the continuous profile
+
+The continuous profile is opt-in. Save a directory response from the configured endpointDirectory to .local/miner-directory.json, then add this section to config.json:
+
+~~~json
+"continuous": {
+  "enabled": true,
+  "directoryFile": ".local/miner-directory.json",
+  "reserveRaw": "0",
+  "checkSeconds": 300,
+  "channelDurationSeconds": 600,
+  "discoveryCandidatesPerRound": 20
+}
+~~~
+
+The file must use the same data array, model_slug, endpoint and offer identity fields as the normal endpoint directory. Directory rows only nominate miners; prices, signatures, identity and readiness are rechecked. This mode uses signed offers, runs faucet checks independently and ignores old purchase pacing timestamps. If a cooperative close remains unconfirmed past its on-chain channel deadline, the verified output and claim are retained for reconciliation while the runner can select a different miner.
 
 ### Use your own task queue
 
@@ -266,7 +291,7 @@ A fresh endpoint challenge binds pinned genesis, miner account, signed-offer enc
 
 Community URLs are **not miner-signed endpoint advertisements**. The offer-key proof demonstrates enclave-key control at the reached URL.
 
-SDK 0.14.1 supports durable onPrepared only with via=force. This version uses that durable force path. Signed offers are selection/pricing references, **not accepted offer contracts**. There is no silent auto fallback. Internal imports are version-pinned and protocol-tested.
+SDK 0.15.0 supports durable onPrepared only with via=force. This version uses that durable force path. Signed offers are selection/pricing references, **not accepted offer contracts**. There is no silent auto fallback. Internal imports are version-pinned and protocol-tested.
 
 Protocol/transport were derived from the separately tested BLACKBOX integration and copied here. There are no runtime imports from the old checkout.
 
@@ -286,7 +311,7 @@ Older overview pages still describe an unscored opening and can lag the faucet's
 - [Official airdrop terms](https://flop.finance/airdrop/)
 - [Official Testnet overview](https://flop.finance/testnet/)
 - [Named-miner guide](https://docs.flop.network/docs/send-to-specific-miner)
-- [SDK 0.14.1 release](https://github.com/flop-labs/network/releases/tag/sdk%2Fv0.14.1)
+- [SDK 0.15.0 release](https://github.com/flop-labs/network/releases/tag/sdk%2Fv0.14.1)
 
 ## Development and validation
 

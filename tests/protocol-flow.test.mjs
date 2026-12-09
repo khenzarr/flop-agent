@@ -49,9 +49,9 @@ function fixturePair(seed) {
     sign: payload => `0x${Buffer.from([1, ...crypto.sr25519Sign(payload, pair)]).toString('hex')}` };
 }
 
-function protocolHarness({ corruptReceipt = false, postFailure, malformedOpen = false, pendingAck = false, wireTurnDelayMs,
+function protocolHarness({ offered = false, corruptReceipt = false, postFailure, malformedOpen = false, pendingAck = false, wireTurnDelayMs,
   visibilityFailures = 0, openFailureBody, openAttemptsChanged, wireDelayPhase, wireDelayMs,
-  holdCloseResponse = false, closeReadFailure = false, closeReportedTxHash = settleHash, reuseConnection = false, rawSigning = false } = {}) {
+  holdCloseResponse = false, closeExpires = false, closeReadFailure = false, closeReportedTxHash = settleHash, reuseConnection = false, rawSigning = false } = {}) {
   const funding = fixturePair(71); const miner = fixturePair(72);
   const enclave = cc.SessionKey.fromSeed(new Uint8Array(32).fill(73));
   const identity = { requestedSlug: 'fixture/model', registryModel: 'Fixture', registryVersion: '1',
@@ -79,14 +79,14 @@ function protocolHarness({ corruptReceipt = false, postFailure, malformedOpen = 
       timestamp: { now: async () => codec(Date.now()) },
       computeChannel: { channels: async () => {
         if (closeReadFailure && counts.posts.includes('/session/close')) throw Object.assign(new Error('WALLET_READ_TIMEOUT'), { code: 'WALLET_READ_TIMEOUT' });
-        return some({ state: { type: settledClaim ? 'Closed' : 'Open' } });
+        return some({ state: { type: settledClaim && !closeExpires ? 'Closed' : 'Open' }, openedAt:codec(100),sla:{maxDuration:codec(1200)} });
       } },
     },
   };
   const api = {
     genesisHash: hash(TESTNET_GENESIS), consts: { system: { blockHashCount: codec(100) }, babe: { expectedBlockTime: codec(1000) } },
     at: async () => at,
-    rpc: { chain: { getFinalizedHead: async () => hash(blockHash), getHeader: async () => ({ number: codec(settledClaim ? 101 : 100) }),
+    rpc: { chain: { getFinalizedHead: async () => hash(blockHash), getHeader: async () => ({ number: codec(settledClaim ? (closeExpires ? 1301 : 101) : 100) }),
       getBlockHash: async () => hash(blockHash), getBlock: async () => ({ block: { extrinsics: [{
         isSigned: true, signer: codec(miner.address), hash: hash(settleHash),
         method: { section: 'computeChannel', method: 'settle', args: [settledClaim.channelId, settledClaim.finalRoot,
@@ -115,6 +115,17 @@ function protocolHarness({ corruptReceipt = false, postFailure, malformedOpen = 
     } } },
     disconnect: async () => { counts.disconnects++; },
   };
+  const offer = {miner:miner.address,modelHash:identity.modelHash,precision:identity.precision,enclaveKey:enclave.publicKey,minEscrow:2000n,maxTurns:1,maxDuration:1200n,reattestEvery:1,capacityHint:10000n,expiry:1000n,nonce:9n};
+  const offerSignature = raw(miner.sign(cc.sessionOfferMessage(raw(TESTNET_GENESIS),offer)));
+  if(offered){
+    const force = api.tx.computeChannel.forceOpen;
+    api.tx.computeChannel.openChannelWithOffer = (...args) => {
+      assert.equal(hex(args[1]),hex(offerSignature));assert.equal(args[0].nonce,9n);
+      const tx=force(null,null,null,null,null,args[4]);
+      tx.send=callback=>{counts.broadcasts++;counts.timeline.push('broadcast');const data=[codec(privateIntent.channelId),raw(identityWire.measuredRoot),codec(2000)];data.names=['channel_id','measured_root','escrow'];callback({txHash:hash(openHash),status:{isFinalized:true,asFinalized:hash(blockHash)},events:[{event:{section:'computeChannel',method:'ChannelOpened',data}}]});return ()=>{};};return tx;
+    };
+    api.tx.computeChannel.forceOpen=()=>{throw Error('FORCE_FALLBACK_FORBIDDEN');};
+  }
   if (rawSigning) {
     api.query = { timestamp: { now: { key: () => '0x1234' } } };
     api.rpc.chain.getHeader.raw = async head => { assert.equal(head.toHex(), blockHash); return { number: '0x64' }; };
@@ -132,7 +143,7 @@ function protocolHarness({ corruptReceipt = false, postFailure, malformedOpen = 
     readMinerCapacity: async () => ({ fits: true, rate: 1n }),
     createDirectSessionRuntime: async () => ({
       agentAddress: funding.address, genesisHash: raw(TESTNET_GENESIS), maxDuration: 1200n, basePerTurn: 1n,
-      resolveIdentity: async () => identity, minerCalibrated: async () => true,
+      offers:async()=>[{offer,minerSignature:offerSignature}], resolveIdentity: async () => identity, structuredChatOnly: async () => false, minerCalibrated: async () => true,
       snapshot: async () => ({ block: pendingAck && ++counts.snapshots > 1 ? 121n : 100n, channel: {
         state: pendingAck ? 'PendingAck' : 'Open', miner: miner.address, agentKey, enclaveKey: pendingAck ? new Uint8Array(32) : enclave.publicKey,
         ...identity, escrow: 2000n, openedAt: 100n, authoredOpenedAt: 100n, maxDuration: 1200n,
@@ -263,7 +274,7 @@ function protocolHarness({ corruptReceipt = false, postFailure, malformedOpen = 
     signPayload: async () => ({ id: 1, signature: funding.sign(crypto.blake2AsU8a(encodedPayload, 256)) }),
     saveVerified: async (receipt, claim, savedReply) => { counts.saved.push({ receipt, claim, reply: savedReply }); counts.timeline.push('save-verified'); } };
   const draft = { address: funding.address, miner: miner.address, endpoint, model: identity.requestedSlug,
-    prompt: 'A synthetic public task.', maxCostRaw: '2000', maxFeeRaw: '100' };
+    prompt: 'A synthetic public task.', maxCostRaw: '2000', maxFeeRaw: '100', ...(offered?{opening:'offer',offerSignature:hex(offerSignature),offerNonce:'9',indexerUrl:'https://fixture-indexer.example'}:{}) };
   return { adapter, hooks, draft, counts, whenTurnStarted, waitForDelayedRequest, getIntent: () => privateIntent };
 }
 
@@ -398,7 +409,7 @@ test('a finality read failure retains its primary cause without SDK recovery or 
 });
 
 test('pinned real SDK composes wallet funding, authenticated turn verification and exact finalized cooperative settlement', { timeout: 15000 }, async t => {
-  assert.equal(WALLET_SDK_VERSION, '0.14.1');
+  assert.equal(WALLET_SDK_VERSION, '0.16.0');
   const h = protocolHarness(); const prepared = await h.adapter.prepare(h.draft, h.hooks);
   t.after(() => prepared.dispose());
   assert.equal(h.counts.signatures, 0); assert.equal(h.counts.broadcasts, 0); assert.deepEqual(h.counts.posts, []);
@@ -491,4 +502,43 @@ test('a malformed successful miner open response retains its fixed primary failu
   assert.deepEqual(h.counts.posts, ['/session/open']); assert.equal(h.counts.saved.length, 0);
   assert.equal(h.counts.signatures, 1); assert.equal(h.counts.broadcasts, 1);
   assert.equal(h.counts.writes.filter(value => value.kind === 'chain-submit').length, 1);
+});
+
+
+test('installed official SDK admits current Testnet runtime 1014049 and refuses unqualified versions',async()=>{
+ const runtime=await import(new URL('./runtime-compatibility.js',import.meta.resolve('@flop-labs/sdk')));
+ assert.doesNotThrow(()=>runtime.assertSupportedSpecVersion(1014047));
+ assert.doesNotThrow(()=>runtime.assertSupportedSpecVersion(1014049));
+ assert.throws(()=>runtime.assertSupportedSpecVersion(1014048));
+ assert.throws(()=>runtime.assertSupportedSpecVersion(1014046));
+});
+
+test('HTTP-only funding completes the real session SDK with one broadcast and finalized block observation',async t=>{
+ const h=protocolHarness(),api=await h.adapter.connect(WALLET_RPC);api.hasSubscriptions=false;
+ const force=api.tx.computeChannel.forceOpen;api.tx.computeChannel.forceOpen=(...args)=>{const tx=force(...args);tx.toHex=()=> '0x123456';return tx;};
+ api.rpc.author={submitExtrinsic:async encoded=>{assert.equal(encoded,'0x123456');h.counts.broadcasts++;return hash(openHash);}};
+ const block=api.rpc.chain.getBlock;api.rpc.chain.getBlock=async head=>h.counts.posts.includes('/session/close')?block(head):{block:{extrinsics:[{hash:hash(openHash)}]}};
+ const view=await api.at(),events=view.query.system.events;
+ view.query.system.events=async()=>{
+  if(h.counts.posts.includes('/session/close'))return events();
+  const phase={isApplyExtrinsic:true,asApplyExtrinsic:{toNumber:()=>0}};
+  return [{phase,event:{section:'system',method:'ExtrinsicSuccess',data:[]}}, {phase,event:{section:'computeChannel',method:'ForceOpenRequested',data:[raw(h.getIntent().channelId),codec(120),codec(2000)],meta:{fields:[{name:'channel_id'},{name:'ack_deadline'},{name:'escrow'}]}}}];
+ };
+ const prepared=await h.adapter.prepare(h.draft,h.hooks);t.after(()=>prepared.dispose());
+ const result=await prepared.execute();assert.equal(result.reply,reply);assert.equal(result.settlementVerification,'FINALIZED_EXACT');assert.equal(h.counts.broadcasts,1);assert.equal(h.counts.signatures,1);
+});
+
+ test('signed-offer funding persists the exact channel before one broadcast and settles without force acknowledgement',async t=>{
+ const h=protocolHarness({offered:true});const prepared=await h.adapter.prepare(h.draft,h.hooks);t.after(()=>prepared.dispose());
+ assert.equal(h.getIntent().opening,'offer');assert.equal(h.getIntent().nonce,'9');assert.equal(h.counts.broadcasts,0);
+ const result=await prepared.execute();assert.equal(result.settlementVerification,'FINALIZED_EXACT');assert.equal(result.reply,reply);
+ assert.equal(h.counts.broadcasts,1);assert.equal(h.counts.signatures,1);assert.ok(h.counts.timeline.indexOf('save-intent')<h.counts.timeline.indexOf('broadcast'));
+ });
+ test('a changed inspected offer refuses before any wallet signature or broadcast',async()=>{
+ const h=protocolHarness({offered:true});h.draft.offerSignature='0x'+'11'.repeat(65);
+ await assert.rejects(h.adapter.prepare(h.draft,h.hooks),/no live signed offer/);assert.equal(h.counts.broadcasts+h.counts.signatures,0);
+ });
+
+test('an expired unclosed channel releases the job while retaining its verified output and one-shot close',async t=>{
+ const h=protocolHarness({offered:true,closeExpires:true});const p=await h.adapter.prepare(h.draft,h.hooks);t.after(()=>p.dispose());await assert.rejects(p.execute());assert.ok(h.counts.saved.some(x=>x.reply===reply));assert.equal(h.counts.broadcasts,1);assert.equal(h.counts.posts.filter(x=>x==='/session/close').length,1);
 });
