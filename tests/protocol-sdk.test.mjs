@@ -443,7 +443,7 @@ test('Closed channel storage alone never becomes finalized settlement evidence',
 });
 
 test('PendingAck and Open reconciliation reports finalized state without an expensive terminal scan', async () => {
-  for (const state of ['PendingAck', 'Open']) {
+  for (const state of ['PendingAck', 'Open', 'Settling']) {
     const h = harness({ state });
     h.api.rpc.chain.getBlockHash = async () => assert.fail('An unclosed finalized channel needs no historical scan');
     h.advanceChain({ block: 5000n });
@@ -478,6 +478,13 @@ test('reconciliation requires the exact finalized cooperative claim and miner-si
   const observed = await h.adapter.reconcile({ intent, claim });
   assert.equal(observed.kind, 'SETTLED'); assert.equal(observed.settlementVerification, 'FINALIZED_EXACT');
   assert.equal(observed.minerPaidRaw, '1990'); assert.equal(h.counts.signature, 0); assert.equal(h.counts.posts, 0);
+  for(const method of ['batch','batchAll','forceBatch']){
+    const batched=harness({chainCall:{...tx,method:{section:'utility',method,args:[[tx.method]]}},events});
+    const result=await batched.adapter.reconcile({intent,claim});assert.equal(result.kind,'SETTLED');assert.equal(result.settlementVerification,'FINALIZED_EXACT');
+    const changed={...tx.method,args:[...args]};changed.args[4]=`0x${'55'.repeat(64)}`;
+    const wrong=harness({chainCall:{...tx,method:{section:'utility',method,args:[[changed]]}},events});
+    await assert.rejects(wrong.adapter.reconcile({intent,claim}),/WALLET_SETTLEMENT_MISMATCH/);
+  }
   const mismatch = harness({ chainCall: { ...tx, signer: val(pair.address) }, events });
   await assert.rejects(() => inspectFinalized({ api: mismatch.api, sdk: mismatch.sdk, intent, claim }), /WALLET_SETTLEMENT_MISMATCH/);
 });
@@ -512,4 +519,15 @@ test('current ForceOpenExpired refund reads its named amount after the miner fie
  const event={section:'computeChannel',method:'ForceOpenExpired',data:[zero,val(other.address),val(2000),val(7)],meta:{fields:[{name:'channel_id'},{name:'miner'},{name:'refunded'},{name:'failed_acks'}]}};
  const h=harness({chainCall:tx,events:[{phase:{isApplyExtrinsic:true,asApplyExtrinsic:{toNumber:()=>0}},event}]});
  const observed=await h.adapter.reconcile({intent});assert.equal(observed.kind,'REFUNDED');assert.equal(observed.refundedRaw,'2000');assert.equal(observed.settlementVerification,'FINALIZED_EXACT');assert.equal(h.counts.broadcast,0);
+});
+
+test('a missing finalized channel remains unknown without scanning historical blocks',async()=>{
+ const h=harness({state:'MISSING'});h.api.rpc.chain.getBlockHash=async()=>{throw Error('HISTORY_SCAN_FORBIDDEN');};
+ const result=await h.adapter.reconcile({intent});assert.equal(result.kind,'UNKNOWN');assert.equal(result.reason,'CHANNEL_NOT_OBSERVED');assert.equal(h.counts.signature+h.counts.broadcast,0);
+});
+
+test('missing-channel routing proof requires a finalized consumed nonce and expired transaction era',async()=>{
+ const h=harness();const at=await h.api.at();at.query.computeChannel.channels=async()=>none;at.query.system.account=async()=>({nonce:val(8)});h.advanceChain({block:200n});
+ const submission={eraBirth:'100',eraPeriod:'64',accountNonce:'7',txHash:zero};let r=await h.adapter.reconcile({intent,submission});assert.equal(r.originalSubmissionCannotLand,true);assert.equal(r.kind,'UNKNOWN');assert.equal(r.settlementVerification,'NOT_VERIFIED');
+ at.query.system.account=async()=>({nonce:val(7)});r=await h.adapter.reconcile({intent,submission});assert.equal(r.originalSubmissionCannotLand,undefined);assert.equal(h.counts.signature+h.counts.broadcast,0);
 });

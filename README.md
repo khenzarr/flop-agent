@@ -135,7 +135,7 @@ An initial human check or a server response requiring operator action is not byp
 | faucet.minCheckIntervalSeconds | 300 |
 | faucet.timeoutMs | 30000 |
 
-The check interval is a minimum backoff; longer server cooldowns are honored. Set faucet.enabled to false to disable automatic claims. Dry-run, discover, doctor, status and read-only reconciliation never claim funds. Faucet request state is private under ignored .local/faucet-state.json.
+The check interval is a minimum backoff; longer server cooldowns are honored. When the official faucet advertises asyncClaims, the agent stores its receipt privately and polls the status route with an Authorization header. Spend-based rollover eligibility is decided by the server, without adding a blanket 24-hour local wait after every finalized claim. Set faucet.enabled to false to disable automatic claims. Dry-run, discover, doctor, status and read-only reconciliation never claim funds. Faucet request state is private under ignored .local/faucet-state.json.
 
 ~~~mermaid
 flowchart LR
@@ -184,7 +184,7 @@ The runner, doctor, discovery and reconciliation commands share a genesis-verifi
 .\Start-Agent.ps1
 ~~~
 
-Keep PowerShell running. It selects miners, generates tasks and processes jobs serially. Default task families are arithmetic, sorting, unit conversion and structured extraction.
+Keep PowerShell running. The runner serializes wallet submissions and generates reproducible engineering workloads: ledger reconciliation, dependency critical paths, 0/1 resource optimization, incident analysis, inventory auditing and reliability design. Inputs contain synthetic data, and computed result fields have local reference answers. Each task allows up to 700 output tokens for the result and an explanation.
 
 Continuous operation has no faucet-based spending cadence or extra delay between completed jobs. It selects the next affordable offer immediately; faucet eligibility checks run independently. A saved pacing timestamp from an older version no longer pauses purchases.
 
@@ -220,7 +220,7 @@ The continuous profile is opt-in. Save a directory response from the configured 
 }
 ~~~
 
-The file must use the same data array, model_slug, endpoint and offer identity fields as the normal endpoint directory. Directory rows only nominate miners; prices, signatures, identity and readiness are rechecked. This mode uses signed offers, runs faucet checks independently and ignores old purchase pacing timestamps. If a cooperative close remains unconfirmed past its on-chain channel deadline, the verified output and claim are retained for reconciliation while the runner can select a different miner.
+The file must use the same data array, model_slug, endpoint and offer identity fields as the normal endpoint directory. Directory rows only nominate miners; prices, signatures, identity and readiness are rechecked. This mode uses signed offers, runs faucet checks independently and ignores old purchase pacing timestamps. Once a verified response and cooperative claim are durably saved and the single close request has started, continuous mode hands payment observation to the background monitor and can select a different miner immediately. The original close delivery remains alive; it is not resent. A response awaiting payment is VERIFIED_PAYMENT_PENDING, never COMPLETE without exact finalized evidence. Fresh claims are checked first; old unresolved records receive increasing read-only backoff. Continuous mode opts out of the SDK fee-multiplier ceiling while still checking the actual opening fee, balance and signed escrow.
 
 ### Use your own task queue
 
@@ -319,6 +319,27 @@ Older overview pages still describe an unscored opening and can lag the faucet's
 pnpm test
 ~~~
 
-The 120-test suite covers synthetic wallet import, exact signatures, real SDK protocol composition, endpoint proof binding, unknown outcomes, Windows atomic persistence, process locks and pricing. Live read-only price comparison and the PowerShell dry-run path passed. New faucet request behavior is tested against synthetic responses, including the real SDK with mocked HTTP; no live faucet claim was sent during feature validation.
+As of 14 December 2026, all 194 local tests pass. Recovery coverage includes batched payments and refunds, forced-finality windows, shared nonce serialization, and durable handling of uncertain cleanup broadcasts. Coverage includes exact payment evidence, asynchronous faucet receipt persistence across restart, server-directed refill timing, background close delivery, and computed engineering workload results.
 
-**No paid acceptance cycle has been verified from this standalone repository.** Previous manual BLACKBOX success is not acceptance evidence for this automation.
+The production journal contains exact finalized paid sessions. A verified model response is not itself evidence of finalized payment or future voucher entitlement. Live faucet availability, miner throughput and finality depend on the network.
+
+The 9 December FLOP announcement describes the miner voucher formula as min(escrow, processed G_n times fixed price), with retroactive recalculation. It does not establish an identical Agent voucher coefficient. This runner records verified work and finalized payment rather than predicting Mainnet rewards. Longer workloads or a larger token allowance are not a guarantee of more credited G_n or vouchers.
+
+- [FLOP voucher announcement](https://x.com/flop_labs/status/2130606135707398374)
+- [Official agent guide and asynchronous claim protocol](https://flop.network/llms.txt)
+
+Live directory scans rotate through the configured candidate pool. A recent unsigned preparation failure briefly defers that miner while other offers are priced; this routing backoff does not pause the purchase loop or retry a submitted payment.
+
+Continuous sessions hand off after the verified turn and accepted checkpoint. The SDK calibrated block wait, one cooperative close delivery and exact finalized observation continue in the background. No protocol wait is bypassed and a pending answer is never reported as a settled payment.
+
+Faucet busy replies follow the official nonce rule: an edge queue busy response preserves the same signed request, while a definitive unpaid busy refusal releases the nonce after the server retry window. Recent ambiguous funded jobs receive prompt background checks, and exact finalized opening rejections are recorded as FAILED_ON_CHAIN without being treated as paid inference. Qwen workloads use the previously working /no_think production hint while retaining multi-step input datasets and independently checked result fields.
+
+### Automatic channel recovery
+
+Continuous mode runs faucet checks, current-payment observation, historical reconciliation and expired-channel cleanup independently. The cleanup lane uses the same wallet and nonce queue as new purchases. It checks finalized ownership, miner, model and escrow before grouping up to 16 expired channels into one atomic `utility.batchAll` transaction to amortize fees. Expired Open channels use `timeout`, expired PendingAck channels use `expireForceOpen`, and Settling channels use `finalize` only after their on-chain challenge window. A refund is recorded separately from paid inference and does not count as a voucher-producing settlement.
+
+Every recovery broadcast is journaled before submission. An uncertain transaction is observed without rebroadcast until its mortal era has expired and fresh finalized storage still requires cleanup. Server-mandated faucet retry windows and chain challenge windows remain in effect. `continuous.recoveryEnabled: false` disables signed cleanup; observation and faucet checks continue. Miner close delivery failures are stored as bounded public error codes rather than losing the original failure after a background handoff.
+
+Finality verification recognizes matching compute-channel calls nested inside `utility.batch`, `utility.batchAll` and `utility.forceBatch`. Each result still requires its own channel, exact terminal event, transaction index, signer and receipt; a batch or Closed storage value alone is not a successful payment.
+
+Consumed offers are checked at finalized heads before and after endpoint proof. A consumed cheap quote falls through to the next verified quote from the same price comparison, avoiding another complete directory scan and unfunded SDK preparation. The signing-time nonce check still handles the remaining inclusion race.

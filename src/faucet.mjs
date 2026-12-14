@@ -2,6 +2,7 @@ import {mkdir,open,readFile,rename} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {claimTestnetAgentFunds,d10AgentClaimMessage,D10_FAUCET_GENESIS_HASH} from '@flop-labs/sdk';
+import {claimAsyncAgentFunds} from './faucet-async.mjs';
 import {decodeAddress,encodeAddress} from '@polkadot/util-crypto';
 export const FAUCET_ENDPOINT='https://faucet.flop.network';
 const queues=new Map();
@@ -56,7 +57,7 @@ function validAccounts(accounts){
 }
 
 export class AutoFaucet {
- constructor({root,config={},emit=()=>{},now=()=>Date.now(),claim=claimTestnetAgentFunds,fetcher=globalThis.fetch}={}){
+ constructor({root,config={},emit=()=>{},now=()=>Date.now(),claim=claimAsyncAgentFunds,fetcher=globalThis.fetch}={}){
   this.path=resolve(root??'.','.local','faucet-state.json');
   this.config={enabled:true,endpoint:FAUCET_ENDPOINT,minCheckIntervalSeconds:300,timeoutMs:30000,...config};
   if(typeof this.config.endpoint!=='string'||this.config.endpoint.replace(/\/+$/,'')!==FAUCET_ENDPOINT
@@ -112,7 +113,8 @@ export class AutoFaucet {
    const result={ready:false,reason,nextCheckAt:account.nextCheckAt,...attentionFields()};
    this.emit({event:'faucet-waiting',reason,nextCheckAt:result.nextCheckAt,...attentionFields()});return result;
   };
-  if(time(account.nextCheckAt)>now)return {ready:false,reason:account.lastReason??'FAUCET_COOLDOWN',...(Number.isSafeInteger(account.active?.lastResult?.httpStatus)?{httpStatus:account.active.lastResult.httpStatus}:{}),nextCheckAt:account.nextCheckAt,...attentionFields()};
+  const reviewLocalCooldown=account.active?.status==='ACCEPTED_FINALIZED'&&account.lastReason==='FAUCET_FUNDS_BELOW_REQUIRED'&&account.nextCheckSource!=='server'&&time(account.lastAcceptedAt)!==null&&now>=time(account.lastAcceptedAt)+interval;
+  if(time(account.nextCheckAt)>now&&!reviewLocalCooldown)return {ready:false,reason:account.lastReason??'FAUCET_COOLDOWN',...(Number.isSafeInteger(account.active?.lastResult?.httpStatus)?{httpStatus:account.active.lastResult.httpStatus}:{}),nextCheckAt:account.nextCheckAt,...attentionFields()};
   if(stopped())return {ready:false,reason:'AGENT_STOPPED'};
   let limits;
   try{
@@ -124,6 +126,8 @@ export class AutoFaucet {
   if(limits?.network!=='testnet'||limits.claimService?.genesisHash?.toLowerCase()!==D10_FAUCET_GENESIS_HASH
    ||limits.stale===true)return wait('FAUCET_IDENTITY_UNVERIFIED');
   const lane=limits.faucet?.agent,cooldown=positiveWhole(lane?.cooldownSeconds);
+  const spendRollover=lane?.rolloverRequiresSpend===true&&Number(lane?.refillSpendMultiplier)>0;
+  if(reviewLocalCooldown&&!spendRollover&&time(account.nextCheckAt)>now)return {ready:false,reason:account.lastReason,nextCheckAt:account.nextCheckAt};
   if(!cooldown||!positiveWhole(lane?.grantFlop)||!positiveWhole(lane?.refillFlop)||!positiveWhole(lane?.rolling24HourCapFlop))return wait('FAUCET_LIMITS_INVALID');
   account.cooldownSeconds=cooldown;
   this.policy={refillRaw:(BigInt(lane.refillFlop)*10n**18n).toString(),cooldownSeconds:cooldown};
@@ -136,7 +140,7 @@ export class AutoFaucet {
    // An accepted finalized server response is still not independently labelled a
    // verified grant. Its cooldown nevertheless prevents another funding request.
    const eligible=time(account.lastAcceptedAt);
-   if(eligible!==null&&now<eligible+cooldown*1000)return wait('FAUCET_COOLDOWN',eligible+cooldown*1000);
+   if(!spendRollover&&eligible!==null&&now<eligible+cooldown*1000)return wait('FAUCET_COOLDOWN',eligible+cooldown*1000);
    let last;
    try{if(!decimal.test(account.lastNonce??''))throw Error();last=BigInt(account.lastNonce);}catch{throw failure('FAUCET_STATE_INVALID');}
    const clock=BigInt(Math.max(0,Math.floor(now))),nonce=(clock>last?clock:last+1n).toString();
@@ -146,12 +150,13 @@ export class AutoFaucet {
    await this._save(state); // Must finish before signing and before the SDK can POST.
   }
   if(!decimal.test(active.nonce??'')||active.nonce.length>19)throw failure('FAUCET_STATE_INVALID');
+  if(active.receipt!==undefined&&(typeof active.receipt!=='string'||active.receipt.length>8192||/[\x00-\x20\x7f]/.test(active.receipt)))throw failure('FAUCET_STATE_INVALID');
   if(active.signature!==null&&active.signature!==undefined&&!signatureHex(active.signature))throw failure('FAUCET_STATE_INVALID');
   if(stopped())return {ready:false,reason:'AGENT_STOPPED'};
   const expected=Buffer.from(d10AgentClaimMessage(address,active.nonce),'utf8');
   let result;
   try{
-   result=await this.claim(address,{endpoint:FAUCET_ENDPOINT,nonce:active.nonce,timeout:this.config.timeoutMs,sign:async message=>{
+   result=await this.claim(address,{endpoint:FAUCET_ENDPOINT,nonce:active.nonce,timeout:this.config.timeoutMs,signal,fetcher:this.fetcher,receipt:active.receipt,saveReceipt:async receipt=>{active.receipt=receipt;await this._save(state);},sign:async message=>{
     if(stopped())throw failure('AGENT_STOPPED');
     if(!Buffer.from(message).equals(expected))throw failure('FAUCET_SIGNING_PAYLOAD_MISMATCH');
     if(!active.signature){
@@ -171,6 +176,7 @@ export class AutoFaucet {
   const outcome=['accepted','refused','unavailable','unknown'].includes(result?.outcome)?result.outcome:'unknown';
   active.lastResult={outcome,...(/^0x[0-9a-f]{64}$/i.test(result?.txHash??'')?{txHash:result.txHash}:{}),
    ...(['included','finalized'].includes(result?.transferStatus)?{reportedTransferStatus:result.transferStatus}:{}),
+   ...(result?.queue==='busy'?{queue:'busy'}:{}),
    ...(Number.isSafeInteger(result?.status)?{httpStatus:result.status}:{}),
    ...(/^[a-z][a-z0-9_]{1,79}$/.test(result?.reason??'')?{reason:result.reason}:{})};
   let next=now+interval,reason;
@@ -183,28 +189,32 @@ export class AutoFaucet {
    // For a new accepted claim replace the prior grant time; idempotent replay of
    // this same nonce must not extend the account cooldown indefinitely.
    if(account.lastAcceptedNonce!==active.nonce){account.lastAcceptedAt=new Date(now).toISOString();account.lastAcceptedNonce=active.nonce;}
-   if(active.status==='ACCEPTED_FINALIZED')next=Math.max(next,time(account.lastAcceptedAt)+cooldown*1000);
+   if(active.status==='ACCEPTED_FINALIZED'&&!spendRollover)next=Math.max(next,time(account.lastAcceptedAt)+cooldown*1000);
    reason='FAUCET_FUNDS_BELOW_REQUIRED';
    this.emit({event:'faucet-claim-accepted',txHash:result.txHash,transferStatus:result.transferStatus,nextCheckAt:new Date(next).toISOString()});
   }else if(outcome==='refused'||outcome==='unavailable'){
-   const definitiveUnpaid=['transfer_failed','transfer_preparation_failed'].includes(result.reason);
-   active.status=unresolved&&!definitiveUnpaid?'UNKNOWN':'REFUSED';
+   const definitiveUnpaid=['transfer_failed','transfer_preparation_failed','signing_held'].includes(result.reason)||(result.reason==='faucet_busy'&&result.queue!=='busy');
+   active.status=(unresolved||result.queue==='busy')&&!definitiveUnpaid?'UNKNOWN':'REFUSED';
    reason=publicReason(result.reason,outcome==='unavailable'?'FAUCET_UNAVAILABLE':'FAUCET_REFUSED');
    // Eligibility/spend failures have no reason to be hammered every short loop.
    if(['agent_daily_cap','cooldown','agent_cooldown'].includes(result.reason)&&!result.nextEligibleAt&&!result.retryAfterSeconds)next=Math.max(next,now+cooldown*1000);
    if(result.status===429&&!result.retryAfterSeconds&&!result.nextEligibleAt&&!result.nextFreeAt)next=Math.max(next,now+interval);
-   if(['fix_request','report_to_operator'].includes(result.action)){
+   if(result.reason==='agent_spend_missing'){delete account.requiresAttention;}
+   else if(['fix_request','report_to_operator'].includes(result.action)){
     account.requiresAttention={action:result.action,reason:publicReason(result.reason),since:new Date(now).toISOString()};
     next=Math.max(next,now+cooldown*1000);
     reason=result.action==='fix_request'?'FAUCET_REQUEST_NEEDS_ATTENTION':'FAUCET_OPERATOR_ATTENTION_REQUIRED';
    }else if(result.action==='retry_later')delete account.requiresAttention;
   }else{active.status='UNKNOWN';reason='FAUCET_OUTCOME_UNKNOWN';}
+  account.nextCheckSource=(result?.nextEligibleAt||result?.nextFreeAt||result?.retryAfterSeconds)?'server':'local';
   account.nextCheckAt=new Date(next).toISOString();account.lastReason=reason;
   await this._save(state);
   // Funding acceptance alone says nothing about available spending funds.
   try{available=await getBalance();}catch(error){return {...balanceFailure(error),outcome,nextCheckAt:account.nextCheckAt};}
   if(available>=required){this.emit({event:'faucet-balance-ready',outcome,...(result?.txHash?{txHash:result.txHash}:{})});return {ready:true,outcome,nextCheckAt:account.nextCheckAt};}
-  this.emit({event:'faucet-waiting',reason,...(Number.isSafeInteger(result?.status)?{httpStatus:result.status}:{}),nextCheckAt:account.nextCheckAt,...attentionFields()});
-  return {ready:false,reason,...(Number.isSafeInteger(result?.status)?{httpStatus:result.status}:{}),nextCheckAt:account.nextCheckAt,...attentionFields()};
+  this.emit({event:'faucet-waiting',reason,...(result?.queue==='busy'?{queue:'busy'}:{}),
+   ...(Number.isSafeInteger(result?.status)?{httpStatus:result.status}:{}),nextCheckAt:account.nextCheckAt,...attentionFields()});
+  return {ready:false,reason,...(result?.queue==='busy'?{queue:'busy'}:{}),
+   ...(Number.isSafeInteger(result?.status)?{httpStatus:result.status}:{}),nextCheckAt:account.nextCheckAt,...attentionFields()};
  }
 }

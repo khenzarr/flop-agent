@@ -51,7 +51,7 @@ function fixturePair(seed) {
 
 function protocolHarness({ offered = false, corruptReceipt = false, postFailure, malformedOpen = false, pendingAck = false, wireTurnDelayMs,
   visibilityFailures = 0, openFailureBody, openAttemptsChanged, wireDelayPhase, wireDelayMs,
-  holdCloseResponse = false, closeExpires = false, closeReadFailure = false, closeReportedTxHash = settleHash, reuseConnection = false, rawSigning = false } = {}) {
+  holdCloseResponse = false, expiredDuringTurn = false, closeExpires = false, closeReadFailure = false, closeReportedTxHash = settleHash, usedOfferNonce=false,holdSettlementSnapshot=false,reuseConnection = false, rawSigning = false } = {}) {
   const funding = fixturePair(71); const miner = fixturePair(72);
   const enclave = cc.SessionKey.fromSeed(new Uint8Array(32).fill(73));
   const identity = { requestedSlug: 'fixture/model', registryModel: 'Fixture', registryVersion: '1',
@@ -77,7 +77,7 @@ function protocolHarness({ offered = false, corruptReceipt = false, postFailure,
         events: async () => settledClaim ? [{ phase: { isApplyExtrinsic: true, asApplyExtrinsic: { toNumber: () => 0 } },
           event: { section: 'computeChannel', method: 'Settled', data: [raw(privateIntent.channelId), codec(1990), codec(10), codec(settledClaim.aggregateGn), { isTrue: true }] } }] : [] },
       timestamp: { now: async () => codec(Date.now()) },
-      computeChannel: { channels: async () => {
+      computeChannel: { usedOfferNonces:async()=>({isSome:usedOfferNonce}),channels: async () => {
         if (closeReadFailure && counts.posts.includes('/session/close')) throw Object.assign(new Error('WALLET_READ_TIMEOUT'), { code: 'WALLET_READ_TIMEOUT' });
         return some({ state: { type: settledClaim && !closeExpires ? 'Closed' : 'Open' }, openedAt:codec(100),sla:{maxDuration:codec(1200)} });
       } },
@@ -86,7 +86,7 @@ function protocolHarness({ offered = false, corruptReceipt = false, postFailure,
   const api = {
     genesisHash: hash(TESTNET_GENESIS), consts: { system: { blockHashCount: codec(100) }, babe: { expectedBlockTime: codec(1000) } },
     at: async () => at,
-    rpc: { chain: { getFinalizedHead: async () => hash(blockHash), getHeader: async () => ({ number: codec(settledClaim ? (closeExpires ? 1301 : 101) : 100) }),
+    rpc: { chain: { getFinalizedHead: async () => hash(blockHash), getHeader: async () => ({ number: codec(expiredDuringTurn && counts.posts.includes('/session/turn') ? 1301 : (settledClaim ? (closeExpires ? 1301 : 101) : 100)) }),
       getBlockHash: async () => hash(blockHash), getBlock: async () => ({ block: { extrinsics: [{
         isSigned: true, signer: codec(miner.address), hash: hash(settleHash),
         method: { section: 'computeChannel', method: 'settle', args: [settledClaim.channelId, settledClaim.finalRoot,
@@ -199,6 +199,7 @@ function protocolHarness({ offered = false, corruptReceipt = false, postFailure,
       return json({ ok: true });
     }
     if (path === '/session/turn') {
+      if(expiredDuringTurn)return new Promise((_,reject)=>request.signal.addEventListener('abort',()=>reject(Error('MINER_REQUEST_ABORTED')),{once:true}));
       generatedReceipt = await host.serveTurn({ infer: async input => {
         const envelope = cc.decodeChatTurnEnvelope(input);
         assert.equal(envelope.model, identity.requestedSlug);
@@ -268,6 +269,7 @@ function protocolHarness({ offered = false, corruptReceipt = false, postFailure,
       return request;
     },
   });
+  if(holdSettlementSnapshot){const create=sdk.createDirectSessionRuntime;sdk.createDirectSessionRuntime=async o=>{const rt=await create(o),snapshot=rt.snapshot.bind(rt);rt.snapshot=async(...args)=>{if(counts.posts.includes('/session/checkpoint'))await new Promise((_,reject)=>o.signal?.addEventListener('abort',()=>reject(Error('stopped')),{once:true}));return snapshot(...args);};return rt;};}
   const adapter = new WalletSdkAdapter({ sdk, connect: async rpc => { assert.equal(rpc, WALLET_RPC); counts.connects++; return api; }, minerFetch, reuseConnection });
   const hooks = { saveIntent: async value => { privateIntent = value; counts.timeline.push('save-intent'); },
     beforeWrite: async (kind, metadata) => { counts.writes.push({ kind, ...metadata }); counts.timeline.push(kind); },
@@ -541,4 +543,24 @@ test('HTTP-only funding completes the real session SDK with one broadcast and fi
 
 test('an expired unclosed channel releases the job while retaining its verified output and one-shot close',async t=>{
  const h=protocolHarness({offered:true,closeExpires:true});const p=await h.adapter.prepare(h.draft,h.hooks);t.after(()=>p.dispose());await assert.rejects(p.execute());assert.ok(h.counts.saved.some(x=>x.reply===reply));assert.equal(h.counts.broadcasts,1);assert.equal(h.counts.posts.filter(x=>x==='/session/close').length,1);
+});
+
+test('a hung inference response releases its job at the finalized channel deadline without replaying payment',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});const h=protocolHarness({offered:true,expiredDuringTurn:true});const p=await h.adapter.prepare(h.draft,h.hooks);const outcome=p.execute();const checked=assert.rejects(outcome,/WALLET_CHANNEL_DEADLINE_EXPIRED/);
+ for(let i=0;i<500&&!h.counts.posts.includes('/session/turn');i++)await new Promise(r=>setImmediate(r));
+ assert.ok(h.counts.posts.includes('/session/turn'));t.mock.timers.tick(15000);await checked;assert.equal(h.counts.broadcasts,1);assert.equal(h.counts.posts.filter(x=>x==='/session/turn').length,1);assert.equal(h.counts.saved.length,0);
+});
+
+test('continuous settlement handoff keeps the one close request alive without blocking the next job', {timeout:15000},async t=>{
+ const h=protocolHarness({offered:true,holdCloseResponse:true});h.draft.deferSettlement=true;h.draft.maxFeeMultiplierRaw=0n;const p=await h.adapter.prepare(h.draft,h.hooks);
+ const result=await p.execute();assert.equal(result.settlementVerification,'PENDING');await p.dispose();for(let i=0;i<100&&!h.counts.posts.includes('/session/close');i++)await new Promise(r=>setImmediate(r));
+ assert.equal(h.counts.posts.filter(x=>x==='/session/close').length,1);assert.equal(h.counts.broadcasts,1);assert.ok(h.counts.saved.some(x=>x.reply===reply));assert.equal(h.adapter.closeDeliveries.size,1);await h.adapter.closeConnection();
+});
+
+test('a consumed offer is reselected before signing or broadcasting', {timeout:15000},async t=>{
+ const h=protocolHarness({offered:true,usedOfferNonce:true});const p=await h.adapter.prepare(h.draft,h.hooks);t.after(()=>p.dispose());await assert.rejects(p.execute());assert.equal(h.counts.signatures,0);assert.equal(h.counts.broadcasts,0);
+});
+
+test('verified checkpoint hands off before the SDK calibrated block wait without closing early', {timeout:15000},async t=>{
+ const h=protocolHarness({offered:true,holdSettlementSnapshot:true});h.draft.deferSettlement=true;const p=await h.adapter.prepare(h.draft,h.hooks);const result=await p.execute();assert.equal(result.settlementVerification,'PENDING');assert.equal(result.reply,reply);assert.equal(h.counts.posts.includes('/session/checkpoint'),true);assert.equal(h.counts.posts.includes('/session/close'),false);assert.equal(h.adapter.backgroundSessions.size,1);await p.dispose();assert.equal(h.adapter.backgroundSessions.size,1);await h.adapter.closeConnection();assert.equal(h.adapter.backgroundSessions.size,0);assert.equal(h.counts.broadcasts,1);
 });

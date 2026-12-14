@@ -29,7 +29,7 @@ test('single wallet runner lock excludes a second process instance',async t=>{co
 test('concurrent durable callbacks do not lose verified output or journal entries',async t=>{
  const store=await fixture(t);const r=await executeRecorded({store,candidate,task,session:async hooks=>{await Promise.all([hooks.beforeWrite('chain-submit'),hooks.saveVerified({ok:true},{sig:'fixture'},'3')]);return {reply:'3',settlementVerification:'FINALIZED_EXACT'};}});assert.equal(r.journal.length,1);assert.equal(r.privateReceipt.ok,true);assert.equal(r.output,'3');
 });
-test('generated tasks have distinct IDs and strict output scoring does not reward prompt echoes',()=>{const ids=new Set();for(let i=0;i<100;i++){const t=randomTask();assert.equal(ids.has(t.id),false);ids.add(t.id);assert.equal(assessOutput(t,t.expected).correct,true);assert.equal(assessOutput(t,t.prompt+'\\n'+t.expected).correct,false);}});
+test('generated tasks have distinct IDs and strict output scoring does not reward prompt echoes',()=>{const ids=new Set();for(let i=0;i<100;i++){const t=randomTask();assert.equal(ids.has(t.id),false);ids.add(t.id);assert.equal(assessOutput(t,JSON.stringify({result:JSON.parse(t.expected),analysis:"Worked verification"})).correct,true);assert.equal(assessOutput(t,t.prompt+'\\n'+t.expected).correct,false);}});
 
 import {runAgent} from '../src/engine.mjs';
 import {writeFile} from 'node:fs/promises';
@@ -193,4 +193,17 @@ test('continuous purchases ignore a saved future pacing delay and advance immedi
  await writeFile(resolve(root,'queue.json'),JSON.stringify([{...task,id:'first'},{...task,id:'second'}]));const events=[];
  await runAgent({root,config:{...config,intervalSeconds:86400,tasks:{queueFile:'queue.json'},continuous:{enabled:true,directoryFile:'pool.json',reserveRaw:'0',checkSeconds:30}},wallet:{address:'fixture'},adapter:h.adapter,discoverMiner:async()=>selected,faucet:{ensureFunds:async()=>({ready:true})},emit:e=>events.push(e)});
  const rows=await store.list();assert.deepEqual(rows.map(r=>r.status),['COMPLETE','COMPLETE']);assert.deepEqual(rows.map(r=>r.task.id),['first','second']);assert.ok(!events.some(e=>e.event==='purchase-paced'));
+});
+
+test('a verified response awaiting background settlement is retained without reporting paid success',async t=>{
+ const store=await fixture(t);const result=await executeRecorded({store,candidate,task,session:async h=>{await h.beforeWrite('chain-submit');await h.saveVerified({verified:true},{payable:'110'},'3');throw Object.assign(Error('pending'),{code:'RECONCILIATION_UNKNOWN'});}});
+ assert.equal(result.status,'VERIFIED_PAYMENT_PENDING');assert.equal(result.output,'3');assert.ok(result.privateReceipt);assert.notEqual(result.settlementVerification,'FINALIZED_EXACT');
+});
+test('all six engineering workloads provide sizable datasets and reject incorrect computed results',()=>{
+ for(let category=0;category<6;category++){const task=randomTask({category});assert.equal(task.workloadVersion,2);assert.ok(task.prompt.length>1500);assert.equal(task.maxTokens,700);assert.ok(task.prompt.endsWith('/no_think'));assert.equal(assessOutput(task,JSON.stringify({result:{wrong:1},analysis:'wrong'})).correct,false);}
+});
+
+test('an exact finalized opening rejection releases routing without pretending it was inference or payment',async t=>{
+ const store=await fixture(t),result=await executeRecorded({store,candidate,task,session:async h=>{await h.beforeWrite('chain-submit',{txHash:'0x'+'11'.repeat(32)});throw Object.assign(Error('open failed'),{code:'TRANSACTION_FINALIZED_FAILED'});}});
+ assert.equal(result.status,'FAILED_ON_CHAIN');assert.equal(result.fundingOutcome,'FINALIZED_REJECTED');assert.notEqual(result.settlementVerification,'FINALIZED_EXACT');assert.equal(result.output,undefined);
 });

@@ -3,12 +3,13 @@ import {access,readFile,unlink} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {Store,quarantineInterrupted} from './store.mjs';
 import {randomTask,assessOutput} from './tasks.mjs';
+import {classifyWalletFailure} from './protocol/errors.mjs';
 import {discover} from './discovery.mjs';
 import {WalletSdkAdapter} from './protocol/wallet-sdk.mjs';
 import {createHeadlessSigner} from './session.mjs';
 import {AutoFaucet} from './faucet.mjs';
 import {bootstrapPhase,bootstrapDiscoveryConfig} from './bootstrap.mjs';
-import {continuousSettings,pendingMiners,startMaintenance} from './maintenance.mjs';
+import {continuousSettings,pendingMiners,recentUnavailableMiners,startMaintenance} from './maintenance.mjs';
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 export const formatFlop=raw=>{const n=BigInt(raw),fraction=(n%10n**18n).toString().padStart(18,'0').replace(/0+$/,'');return (n/10n**18n).toString()+(fraction?'.'+fraction:'');};
 export function validateConfig(c){
@@ -30,19 +31,23 @@ export async function executeRecorded({store,candidate,task,session,paymentAddre
  const id=randomUUID();await store.write({id,createdAt:new Date().toISOString(),status:'PREPARING',candidate,task,...(paymentAddress?{paymentAddress}:{}),journal:[],rewardEligibility:'UNVERIFIED'});
  const hooks={id,
   saveIntent:async intent=>store.update(id,r=>{r.privateIntent=intent;}),
-  beforeWrite:async(kind,data={})=>store.update(id,r=>{r.journal.push({kind,at:new Date().toISOString(),...data});r.status=kind==='wallet-sign'?'SIGNING':'RUNNING';}),
+  beforeWrite:async(kind,data={})=>store.update(id,r=>{r.journal.push({kind,at:new Date().toISOString(),...data});r.status=kind==='wallet-sign'?'SIGNING':r.privateReceipt?'VERIFIED_PAYMENT_PENDING':'RUNNING';}),
+  saveCloseDelivery:async delivery=>store.update(id,r=>{r.closeDelivery=delivery;}),
   saveVerified:async(receipt,claim,reply)=>store.update(id,r=>{r.privateReceipt=receipt;r.privateClaim=claim;if(reply!==undefined)r.output=reply;r.status='VERIFIED_PAYMENT_PENDING';}),
  };
  try{
   const result=await session(hooks);
-  await store.update(id,r=>{r.output=result.reply??r.output;r.assessment=assessOutput(task,r.output);r.observation=result.observation;r.settlementVerification=result.settlementVerification;r.status=result.settlementVerification==='FINALIZED_EXACT'?'COMPLETE':'UNKNOWN';r.finishedAt=new Date().toISOString();});
+  await store.update(id,r=>{r.output=result.reply??r.output;r.assessment=assessOutput(task,r.output);r.observation=result.observation;r.settlementVerification=result.settlementVerification;r.status=result.settlementVerification==='FINALIZED_EXACT'?'COMPLETE':result.settlementVerification==='PENDING'?'VERIFIED_PAYMENT_PENDING':'UNKNOWN';r.finishedAt=new Date().toISOString();});
  }catch(error){
-  await store.update(id,r=>{r.status=r.journal.some(j=>['chain-submit','miner-post'].includes(j.kind))?'UNKNOWN':'FAILED_NO_SEND';const code=error?.code??error?.message;r.errorCode=typeof code==='string'&&/^[A-Z][A-Z0-9_]{2,79}$/.test(code)?code:'SESSION_UNCONFIRMED';if(r.status==='FAILED_NO_SEND'&&['MINIMUM_CHANGED_RESELECT','IDENTITY_CHANGED_RESELECT','OFFER_EXPIRED_RESELECT'].includes(code))r.status='RESELECT';
+  await store.update(id,r=>{r.status=r.journal.some(j=>['chain-submit','miner-post'].includes(j.kind))?'UNKNOWN':'FAILED_NO_SEND';const code=error?.code??error?.message;const classified=classifyWalletFailure(error);r.errorCode=typeof code==='string'&&/^[A-Z][A-Z0-9_]{2,79}$/.test(code)?code:classified.code==='WALLET_EXECUTION_REFUSED'?'SESSION_UNCONFIRMED':classified.code;if(r.status==='FAILED_NO_SEND'&&['MINIMUM_CHANGED_RESELECT','IDENTITY_CHANGED_RESELECT','OFFER_EXPIRED_RESELECT','OFFER_NONCE_USED_RESELECT','WALLET_OFFER_UNAVAILABLE_RESELECT'].includes(classified.code.endsWith('_RESELECT')?classified.code:code))r.status='RESELECT';
   if(r.status==='FAILED_NO_SEND'&&code==='WALLET_BALANCE_INSUFFICIENT'&&/^[1-9][0-9]*$/.test(error?.requiredRaw??'')){
    r.status='WAITING_FUNDS';r.requiredRaw=error.requiredRaw;if(/^(0|[1-9][0-9]*)$/.test(error.spendableRaw??''))r.spendableRaw=error.spendableRaw;
   }
+  if(classified.minerPhase){r.minerPhase=classified.minerPhase;r.minerHttpStatus=classified.minerHttpStatus;}
+  if(classified.code==='TRANSACTION_FINALIZED_FAILED'&&r.journal.some(j=>j.kind==='chain-submit')&&!r.journal.some(j=>j.kind==='miner-post')){r.status='FAILED_ON_CHAIN';r.fundingOutcome='FINALIZED_REJECTED';}
   const diagnostic=error?.diagnostics?.failure;
   if(diagnostic&&/^[a-z_]{1,40}$/i.test(diagnostic.stage??'')&&/^[a-z0-9_]{1,80}$/i.test(diagnostic.code??''))r.sessionFailure={stage:diagnostic.stage,code:diagnostic.code};
+  if(r.output!==undefined&&r.privateClaim&&r.privateReceipt&&r.journal.some(j=>j.kind==='chain-submit'))r.status='VERIFIED_PAYMENT_PENDING';
   r.finishedAt=new Date().toISOString();});
  }
  return store.read(id);
@@ -60,7 +65,7 @@ export async function runAgent({root,config,wallet,dryRun=false,once=false,emit=
  const stopPath=resolve(root,'.local','stop'),stopNowPath=resolve(root,'.local','stop-now');
  try{
   await quarantineInterrupted(store);
-  if(!dryRun&&continuous)maintenance=startMaintenance({store,adapter,funding,fundingAdapter,wallet,signal:fundingAbort.signal,intervalSeconds:continuous.checkSeconds,emit});
+  if(!dryRun&&continuous)maintenance=startMaintenance({store,adapter,funding,fundingAdapter,wallet,signal:fundingAbort.signal,intervalSeconds:continuous.checkSeconds,reserveRaw:continuous.reserveRaw,recoveryEnabled:continuous.recoveryEnabled!==false,emit});
   if(!dryRun){
    const prior=(await store.list()).filter(r=>r.status==='WAITING_FUNDS'&&r.paymentAddress===wallet.address&&/^[1-9][0-9]*$/.test(r.requiredRaw??'')).at(-1);
    if(prior){pendingFundingRaw=prior.requiredRaw;pendingFundingId=prior.id;bootstrapCheck=false;}
@@ -87,7 +92,7 @@ export async function runAgent({root,config,wallet,dryRun=false,once=false,emit=
      const maximum=BigInt(balance.spendableRaw)-BigInt(continuous.reserveRaw);
      if(maximum<=0n){emit({event:'purchase-awaiting-refill'});if(once)break;await wait(continuous.checkSeconds*1000);continue;}
      routingPhase='continuous';
-     discoveryConfig={...config,opening:'offer',directoryFile:continuous.directoryFile,modelPreference:config.bootstrap?.modelPreference??config.modelPreference,channelDurationSeconds:continuous.channelDurationSeconds??600,discoveryCandidatesPerRound:continuous.discoveryCandidatesPerRound??12,pricingConcurrency:2,directoryRefreshUrl:continuous.directoryRefreshUrl,maximumEscrowRaw:maximum.toString(),paymentFloorRaw:config.bootstrap?.minimumEscrowRaw,excludedMiners:[...(config.excludedMiners??[]),...pendingMiners(records,wallet.address)]};
+     discoveryConfig={...config,opening:'offer',directoryFile:continuous.directoryFile,modelPreference:config.bootstrap?.modelPreference??config.modelPreference,channelDurationSeconds:continuous.channelDurationSeconds??600,discoveryCandidatesPerRound:continuous.discoveryCandidatesPerRound??12,pricingConcurrency:2,directoryRefreshUrl:continuous.directoryRefreshUrl,maximumEscrowRaw:maximum.toString(),paymentFloorRaw:config.bootstrap?.minimumEscrowRaw,excludedMiners:[...(config.excludedMiners??[]),...pendingMiners(records,wallet.address),...recentUnavailableMiners(records,wallet.address)]};
      pendingFundingRaw=null;pendingFundingId=null;
     }
     if(config.bootstrap?.enabled&&!continuous){
@@ -137,7 +142,7 @@ export async function runAgent({root,config,wallet,dryRun=false,once=false,emit=
       const cancel=async()=>{abortRequested=true;await prepared?.dispose();};cancelActive=cancel;
       try{
        const signPayload=createHeadlessSigner(lease.api,wallet);
-       prepared=await adapter.prepare({address:wallet.address,miner:candidate.miner,endpoint:candidate.endpoint,model:candidate.model,prompt:task.prompt,maxDurationSeconds:discoveryConfig.channelDurationSeconds,maxCostRaw:candidate.escrowRaw,maxFeeRaw:'0',opening:candidate.opening,indexerUrl:discoveryConfig.officialOffers,offerSignature:candidate.offerSignature,offerNonce:candidate.offerNonce}, {...hooks,signPayload});
+       prepared=await adapter.prepare({address:wallet.address,miner:candidate.miner,endpoint:candidate.endpoint,model:candidate.model,prompt:task.prompt,maxTokens:task.maxTokens,deferSettlement:!!continuous,maxFeeMultiplierRaw:continuous?0n:undefined,maxDurationSeconds:discoveryConfig.channelDurationSeconds,maxCostRaw:candidate.escrowRaw,maxFeeRaw:'0',opening:candidate.opening,indexerUrl:discoveryConfig.officialOffers,offerSignature:candidate.offerSignature,offerNonce:candidate.offerNonce}, {...hooks,signPayload});
        if(abortRequested||stopping)throw Error('WALLET_EXECUTION_STOPPED');
        if(continuous){
         await store.update(hooks.id,r=>{r.openingFeeEstimateRaw=prepared.plan.feeEstimateRaw??'0';});

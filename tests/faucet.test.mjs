@@ -40,7 +40,7 @@ test('accepted response without available funds never becomes ready or triggers 
  const h=await fixture(t);h.options.claim=async(a,c)=>{h.counts.claim++;await c.sign(new TextEncoder().encode(d10AgentClaimMessage(a,c.nonce)));return {success:true,outcome:'accepted',transferStatus:'finalized',txHash:'0x'+'22'.repeat(32)};};
  const faucet=new AutoFaucet(h.options),args={wallet:h.wallet,adapter:h.adapter,requiredRaw:'100'};
  const first=await faucet.ensureFunds(args);assert.equal(first.ready,false);assert.equal(first.reason,'FAUCET_FUNDS_BELOW_REQUIRED');
- h.advance(301000);const again=await new AutoFaucet(h.options).ensureFunds(args);assert.equal(again.ready,false);assert.equal(h.counts.claim,1);assert.equal(h.counts.fetch,1);
+ h.advance(301000);const again=await new AutoFaucet(h.options).ensureFunds(args);assert.equal(again.ready,false);assert.equal(h.counts.claim,1);assert.equal(h.counts.fetch,2);
 });
 test('unknown outcome reconciles the same nonce and signature after restart without signing again',async t=>{
  const h=await fixture(t),args={wallet:h.wallet,adapter:h.adapter,requiredRaw:'100'};
@@ -135,7 +135,7 @@ test('partial durable state corruption never discards the old nonce or makes ano
  }
 });
 test('real SDK claim persists exact signature before its mocked POST, then reads finalized available balance',async t=>{
- const h=await fixture(t);delete h.options.claim;const calls=[];
+ const h=await fixture(t);delete h.options.claim;const calls=[];h.options.fetcher=(url,request)=>url.endsWith('/limits')?Promise.resolve(new Response(JSON.stringify(limits()))):globalThis.fetch(url,request);
  t.mock.method(globalThis,'fetch',async(url,request={})=>{
   calls.push({url,method:request.method??'GET'});
   if(url==='https://faucet.flop.network/chain')return new Response(JSON.stringify({network:'testnet',genesisHash:D10_FAUCET_GENESIS_HASH}));
@@ -199,4 +199,35 @@ test('background faucet claim persists accepted funding even if the public balan
  h.options.claim=async(a,c)=>{h.counts.claim++;await c.sign(new TextEncoder().encode(d10AgentClaimMessage(a,c.nonce)));return {success:true,outcome:'accepted',transferStatus:'finalized',txHash:'0x'+'66'.repeat(32)};};
  const result=await new AutoFaucet(h.options).ensureFunds({wallet:h.wallet,adapter:h.adapter,requiredRaw:'0',claimWhenEligible:true});
  assert.equal(h.counts.claim,1);assert.equal(result.reason,'FAUCET_BALANCE_UNAVAILABLE');assert.equal((await h.state()).accounts[h.wallet.address].active.status,'ACCEPTED_FINALIZED');
+});
+
+test('spend-based rollover rechecks eligibility without imposing a fresh 24 hour local delay',async t=>{
+ const h=await fixture(t);h.options.fetcher=async()=>new Response(JSON.stringify({...limits(),faucet:{...limits().faucet,agent:{...limits().faucet.agent,rolloverRequiresSpend:true,refillSpendMultiplier:2}}}));
+ h.options.claim=async(a,c)=>{h.counts.claim++;await c.sign(new TextEncoder().encode(d10AgentClaimMessage(a,c.nonce)));return {success:true,outcome:'accepted',transferStatus:'finalized',txHash:'0x'+'44'.repeat(32)};};
+ const args={wallet:h.wallet,adapter:h.adapter,requiredRaw:'0',claimWhenEligible:true};await new AutoFaucet(h.options).ensureFunds(args);h.advance(301000);await new AutoFaucet(h.options).ensureFunds(args);assert.equal(h.counts.claim,2);
+});
+test('async receipt survives restart and is polled privately without a second signature or POST',async t=>{
+ const h=await fixture(t);delete h.options.claim;let posts=0,polls=0;
+ h.options.fetcher=async(url,req={})=>{
+  if(url.endsWith('/limits'))return new Response(JSON.stringify(limits()));
+  if(url.endsWith('/chain'))return new Response(JSON.stringify({network:'testnet',genesisHash:D10_FAUCET_GENESIS_HASH,asyncClaims:true}));
+  if(url.endsWith('/status')){polls++;assert.equal(req.headers.Authorization,'Bearer fixture-private-receipt');assert.ok(!url.includes('fixture-private-receipt'));h.setBalance(100n);return new Response(JSON.stringify({success:true,status:'finalized',amount:10,txHash:'0x'+'44'.repeat(32)}));}
+  posts++;assert.equal(JSON.parse(req.body).async,true);return new Response(JSON.stringify({status:'pending',receipt:'fixture-private-receipt'}),{status:202,headers:{'Retry-After':'30'}});
+ };
+ const args={wallet:h.wallet,adapter:h.adapter,requiredRaw:'100'};await new AutoFaucet(h.options).ensureFunds(args);assert.equal((await h.state()).accounts[h.wallet.address].active.receipt,'fixture-private-receipt');h.advance(301000);const result=await new AutoFaucet(h.options).ensureFunds(args);assert.equal(result.ready,true);assert.equal(posts,1);assert.equal(polls,1);assert.equal(h.counts.sign,1);assert.ok(!JSON.stringify(h.events).includes('fixture-private-receipt'));
+});
+
+test('a definitive unpaid faucet busy reply releases a previously unknown nonce after server backoff',async t=>{
+ const h=await fixture(t),args={wallet:h.wallet,adapter:h.adapter,requiredRaw:'100'};
+ await new AutoFaucet(h.options).ensureFunds(args);const first=(await h.state()).accounts[h.wallet.address].active.nonce;
+ h.advance(301000);h.options.claim=async(a,c)=>{await c.sign(new TextEncoder().encode(d10AgentClaimMessage(a,c.nonce)));return {outcome:'refused',reason:'faucet_busy',status:503,retryAfterSeconds:600};};
+ await new AutoFaucet(h.options).ensureFunds(args);assert.equal((await h.state()).accounts[h.wallet.address].active.status,'REFUSED');
+ h.advance(601000);await new AutoFaucet(h.options).ensureFunds(args);assert.ok(BigInt((await h.state()).accounts[h.wallet.address].active.nonce)>BigInt(first));
+});
+test('edge queue busy retains the exact unknown nonce and signature through restart',async t=>{
+ const h=await fixture(t),args={wallet:h.wallet,adapter:h.adapter,requiredRaw:'100'};
+ await new AutoFaucet(h.options).ensureFunds(args);const first=(await h.state()).accounts[h.wallet.address].active;
+ h.advance(301000);h.options.claim=async(a,c)=>{await c.sign(new TextEncoder().encode(d10AgentClaimMessage(a,c.nonce)));return {outcome:'refused',reason:'faucet_busy',queue:'busy',status:503,retryAfterSeconds:600};};
+ await new AutoFaucet(h.options).ensureFunds(args);const held=(await h.state()).accounts[h.wallet.address].active;assert.equal(held.status,'UNKNOWN');assert.equal(held.nonce,first.nonce);assert.equal(held.signature,first.signature);assert.equal(held.lastResult.queue,'busy');
+ h.advance(601000);await new AutoFaucet(h.options).ensureFunds(args);assert.equal((await h.state()).accounts[h.wallet.address].active.nonce,first.nonce);assert.equal(h.counts.sign,1);
 });

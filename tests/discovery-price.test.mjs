@@ -12,7 +12,8 @@ function fixture(items,{limit=100}={}){
  const byMiner=new Map(records.map(item=>[item.miner,item]));
  const config={modelPreference:['model/first','model/second'],excludedMiners:[],discoveryCandidatesPerRound:limit,channelDurationSeconds:10,officialOffers:'https://official.example'};
  const head={toHex:()=>hash},at={consts:{computeChannel:{unconsentedReservationTariff:codec(1),maxUnconsentedSessionBlocks:codec(1000)}}};
- const api={genesisHash:{toU8a:()=>bytes},rpc:{chain:{getFinalizedHead:async()=>head,getHeader:async()=>({number:codec(100)})}},disconnect:async()=>{counters.disconnect++;}};
+ at.query={computeChannel:{usedOfferNonces:async miner=>({isSome:byMiner.get(miner).used===true||(byMiner.get(miner).usedAfterProof===true&&counters.proofs.includes(miner))})}};
+ const api={at:async()=>at,genesisHash:{toU8a:()=>bytes},rpc:{chain:{getFinalizedHead:async()=>head,getHeader:async()=>({number:codec(100)})}},disconnect:async()=>{counters.disconnect++;}};
  const adapter={connection:async()=>({api,view:{head,at,block:100n},sdk:{readMinerCapacity:async(_api,miner)=>{counters.capacities.push(miner);return {fits:byMiner.get(miner).fits!==false,rate:byMiner.get(miner).rate??1n};}}})};
  const dependencies={
   getDirectory:async()=>({data:records.map(item=>({model_slug:item.model,endpoint:item.endpoint,offer:{miner:item.miner,modelHash:hash,precision:2,minEscrow:item.hint??'1'}}))}),
@@ -80,4 +81,19 @@ test('bootstrap rejects an expensive chain floor and applies the configured star
 
 test('offer opening prices the consented minimum without the unrelated unconsented reservation tariff',async()=>{
  const h=fixture([{minimum:100n,rate:10000n},{minimum:200n,rate:1n}]);h.config.opening='offer';const r=await h.run();assert.equal(r.miner,h.records[0].miner);assert.equal(r.escrowRaw,'110');assert.equal(r.opening,'offer');
+});
+
+import {selectScanPool} from '../src/discovery.mjs';
+test('live scans rotate through the full directory without exceeding the quote-round size',()=>{
+ const rows=[1,2,3,4,5],c={directoryRefreshUrl:'https://flop.trackingport.com/api/miners',discoveryCandidatesPerRound:3};assert.deepEqual(selectScanPool(rows,c,'rotation-fixture'),[1,2,3]);assert.deepEqual(selectScanPool(rows,c,'rotation-fixture'),[4,5,1]);assert.deepEqual(selectScanPool(rows,c,'rotation-fixture'),[2,3,4]);
+});
+
+
+test('a consumed cheapest offer falls through to the next verified quote in the same comparison',async()=>{
+ const h=fixture([{minimum:100n,used:true},{minimum:200n},{minimum:300n}]);
+ const selected=await h.run();assert.equal(selected.miner,h.records[1].miner);assert.deepEqual(h.counters.proofs,[h.records[1].miner]);assert.equal(h.counters.offers.length,3);assert.ok(h.emit.some(e=>e.reason==='OFFER_NONCE_USED'));
+});
+test('an offer consumed during endpoint proof also falls through without returning a stale funding candidate',async()=>{
+ const h=fixture([{minimum:100n,usedAfterProof:true},{minimum:200n}]);
+ assert.equal((await h.run()).miner,h.records[1].miner);assert.deepEqual(h.counters.proofs,[h.records[0].miner,h.records[1].miner]);assert.equal(h.counters.offers.length,2);
 });

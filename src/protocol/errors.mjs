@@ -1,5 +1,5 @@
 // Derived from the independently verified BLACKBOX Testnet adapter; standalone copy.
-export const WALLET_SAFE_CODES = new Set(['WALLET_NOT_CONNECTED', 'WALLET_BUSY', 'WALLET_APPROVAL_CHANGED', 'WALLET_APPROVAL_EXPIRED',
+export const WALLET_SAFE_CODES = new Set(['WALLET_OFFER_UNAVAILABLE_RESELECT','OFFER_NONCE_USED_RESELECT','TRANSACTION_FINALIZED_FAILED','TRANSACTION_EXPIRED_UNINCLUDED','WALLET_NOT_CONNECTED', 'WALLET_BUSY', 'WALLET_APPROVAL_CHANGED', 'WALLET_APPROVAL_EXPIRED',
   'WALLET_PREVIEW_EXPIRED', 'WALLET_REQUEST_INVALID', 'WALLET_SIGNATURE_REFUSED', 'WALLET_SIGNATURE_INVALID',
   'WALLET_NETWORK_REFUSED', 'WALLET_RUNTIME_UNSUPPORTED', 'WALLET_BALANCE_LOW', 'WALLET_FEE_TOO_HIGH',
   'WALLET_MINER_NOT_READY', 'WALLET_MINER_PROBE_TIMEOUT', 'WALLET_MINER_PROBE_UNAVAILABLE',
@@ -50,6 +50,8 @@ export function classifyWalletFailure(error, fallback = 'WALLET_EXECUTION_REFUSE
     const { value, depth } = stack.pop();
     if (!value || typeof value !== 'object' || seen.has(value)) continue;
     seen.add(value);
+    const message=ownData(value,'message');
+    if(typeof message==='string'&&message.startsWith('no live signed offer matches the miner, model, escrow and duration;'))return {code:'WALLET_OFFER_UNAVAILABLE_RESELECT'};
     if (minerAckTimedOut(value)) return { code: 'WALLET_MINER_ACK_TIMEOUT' };
     for (const key of ['code', 'message']) {
       const code = ownData(value, key);

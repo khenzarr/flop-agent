@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { createMinerFetch } from './wallet-network.mjs';
 import { TESTNET_GENESIS } from './constants.mjs';
 import {submitSignedHttp} from './rpc.mjs';
+import {classifyWalletFailure} from './errors.mjs';
 
 export const WALLET_SDK_VERSION = '0.16.0';
 export const WALLET_RPC = 'wss://testnet.flop.network/';
@@ -13,7 +14,7 @@ const decimal = /^(?:0|[1-9][0-9]*)$/;
 const sha = value => createHash('sha256').update(value).digest('hex');
 const fail = code => Object.assign(new Error(code), { code });
 const accountSubmissions = new Map();
-async function submitForAccount(address, action) {
+export async function submitForAccount(address, action) {
   // Separate runs may progress together; sequence the account's nonce-consuming
   // sign/send step so two approved previews cannot replace each other's nonce.
   const previous = accountSubmissions.get(address) ?? Promise.resolve();
@@ -165,7 +166,7 @@ function forceArgs(intent, sdk) {
 export class WalletSdkAdapter {
   constructor({ connect, sdk, now = () => Date.now(), minerFetch = createMinerFetch, reuseConnection = connect === undefined } = {}) {
     this.connect = connect; this.sdk = sdk; this.now = now; this.minerFetch = minerFetch;
-    this.reuseConnection = reuseConnection; this.sharedConnection = null;
+    this.reuseConnection = reuseConnection; this.sharedConnection = null; this.closeDeliveries = new Map();this.backgroundSessions=new Set();
   }
   async connection() {
     const sdk = this.sdk ??= await loadSdk();
@@ -197,7 +198,10 @@ export class WalletSdkAdapter {
       throw error;
     }
   }
+  finishCloseDelivery(channelId){this.closeDeliveries.get(channelId)?.abort();this.closeDeliveries.delete(channelId);}
   async closeConnection() {
+    await Promise.allSettled([...this.backgroundSessions].map(stop=>stop()));
+    for(const controller of this.closeDeliveries.values()) controller.abort();
     if (!this.sharedConnection) return;
     const shared = await this.sharedConnection;
     if (shared.users) throw fail('WALLET_BUSY');
@@ -227,7 +231,10 @@ export class WalletSdkAdapter {
     // A preflight failure can happen before onPrepared ever waits on this gate.
     gate.catch(() => {});
     const ready = new Promise((resolve, reject) => { readyResolve = resolve; readyReject = reject; });
-    const abort = new AbortController(); const posts = new Set(); let chainSubmitted = false; let walletSigned = false;
+    let handedOff=false,handoffResolve;const handoff=new Promise(resolve=>{handoffResolve=resolve;});
+    const abort = new AbortController(), closeAbort = new AbortController();
+    let closeStartedResolve,closeStartedReject;const closeStarted=new Promise((yes,no)=>{closeStartedResolve=yes;closeStartedReject=no;});closeStarted.catch(()=>{});
+    const posts = new Set(); let chainSubmitted = false; let walletSigned = false;
     let recoveryBlocked = false; let verificationPending = false;
     const assertActive = () => {
       if (disposed || abort.signal.aborted || !approved) throw fail('WALLET_EXECUTION_STOPPED');
@@ -248,7 +255,10 @@ export class WalletSdkAdapter {
           ...(url.pathname === '/session/open' ? { attempt: openAttempt, ...(openRetry ? { retryReason: 'CHANNEL_NOT_VISIBLE' } : {}) } : {}) });
       } else if (method !== 'GET' || url.pathname !== '/session/info') throw fail('WALLET_MINER_PATH_REFUSED');
       try {
-        const response = await rawFetch(input, { ...options, signal: options.signal ? AbortSignal.any([options.signal, abort.signal]) : abort.signal });
+        const detachedClose=draft.deferSettlement===true&&url.pathname==='/session/close';
+        const responsePending=rawFetch(input, { ...options, signal: detachedClose?closeAbort.signal:options.signal ? AbortSignal.any([options.signal, abort.signal]) : abort.signal });
+        if(detachedClose)closeStartedResolve();
+        const response=await responsePending;
         if (method === 'POST' && !response.ok && Number.isInteger(response.status) && response.status >= 400 && response.status <= 599) {
           if (url.pathname === '/session/open' && await channelNotVisible(response)) {
             retryOpen = true; throw fail('WALLET_MINER_CHANNEL_NOT_VISIBLE');
@@ -260,11 +270,12 @@ export class WalletSdkAdapter {
       }
       catch (error) { if (error?.code !== 'WALLET_MINER_CHANNEL_NOT_VISIBLE') recoveryBlocked = true; throw error; }
     };
-    const dispose = async () => {
+    const forceDispose = async () => {
       if (disposed) return;
       disposed = true; abort.abort(); gateReject(fail('WALLET_EXECUTION_STOPPED'));
       await api.disconnect();
     };
+    const dispose=async()=>{if(!handedOff)await forceDispose();};
     try {
       const agentAddress = normalizeAddress(sdk, draft.address); const miner = normalizeAddress(sdk, draft.miner);
       // DNS, TLS and the worker's authentication surface must respond before any escrow preview.
@@ -324,7 +335,7 @@ export class WalletSdkAdapter {
         };
       const options = { api, signer: { address: agentAddress, signer: { signPayload: () => { throw fail('WALLET_UNAPPROVED_SIGN'); } } },
         miner, endpoint: draft.endpoint, model: draft.model, prompt: draft.prompt,
-        maxFlop: BigInt(draft.maxCostRaw), maxTokens: 700, maxDurationSeconds: draft.maxDurationSeconds ?? 1200, via: offered ? 'offer' : 'force', indexerUrl: draft.indexerUrl,
+        maxFlop: BigInt(draft.maxCostRaw), maxTokens: draft.maxTokens??700, maxFeeMultiplierRaw:draft.maxFeeMultiplierRaw, maxDurationSeconds: draft.maxDurationSeconds ?? 1200, via: offered ? 'offer' : 'force', indexerUrl: draft.indexerUrl,
         onPrepared: offered ? undefined : preparePreview,
         beforeOpen: offered ? async (method, args) => {
           if (!['openChannelWithOffer','openChannelWithProfiledOffer'].includes(method)
@@ -359,6 +370,7 @@ export class WalletSdkAdapter {
         const nonce = numberString(await waitRead(api.rpc.system.accountNextIndex(agentAddress)));
         if (nonce !== plan.accountNonce) throw fail('WALLET_ACCOUNT_NONCE_CHANGED');
         const view = await freshFinalized(api, sdk, this.now, abort.signal);
+        if(offered){const latest=await api.at(view.head);if((await latest.query.computeChannel.usedOfferNonces(miner,BigInt(draft.offerNonce))).isSome)throw fail('OFFER_NONCE_USED_RESELECT');}
         if (view.specVersion !== plan.specVersion) throw fail('WALLET_RUNTIME_CHANGED');
         const best = BigInt((await waitRead(api.rpc.chain.getHeader())).number.toString());
         if (best - view.block >= 32n || BigInt(api.consts.system.blockHashCount.toString()) < 64n) throw fail('WALLET_FINALITY_STALE');
@@ -390,6 +402,7 @@ export class WalletSdkAdapter {
         const eraDeath = typeof era.death === 'function' ? BigInt(era.death(Number(view.block))) : view.block + 64n;
         if (afterSigning.specVersion !== plan.specVersion || afterBest >= eraDeath
           || numberString(afterNonce) !== nonce) throw fail('WALLET_APPROVAL_EXPIRED');
+        if(offered&&(await afterSigning.at.query.computeChannel.usedOfferNonces(miner,BigInt(draft.offerNonce))).isSome)throw fail('OFFER_NONCE_USED_RESELECT');
         chainSubmitted = true;
         await oneShot('chain-submit', { channelId: plan.channelId, txHash: tx.hash.toHex(), callHex: plan.callHex,
           accountNonce: nonce, eraBirth: view.block.toString(), eraPeriod: '64' });
@@ -462,8 +475,16 @@ export class WalletSdkAdapter {
         let deliveryError;
         // The miner may finish on-chain while its HTTP response is still pending.
         // Start delivery once, and observe finality independently without retrying it.
-        void sdk.notifyMinerClose(draft.endpoint, settlement, {}, abort.signal, signedHeaders(settlement.channelId, key), safeFetch)
-          .catch(error => { deliveryError = error; });
+        const detached=draft.deferSettlement===true;
+        if(detached)this.closeDeliveries.set(settlement.channelId,closeAbort);
+        void sdk.notifyMinerClose(draft.endpoint, settlement, {}, detached?closeAbort.signal:abort.signal, signedHeaders(settlement.channelId, key), safeFetch)
+          .then(async result=>{await hooks.saveCloseDelivery?.({status:result?'ACKNOWLEDGED':'NO_SUBMITTER',at:new Date().toISOString()});})
+          .catch(async error => { deliveryError = error; closeStartedReject(error); const diagnostic=classifyWalletFailure(error);await hooks.saveCloseDelivery?.({status:'FAILED',at:new Date().toISOString(),...diagnostic}); })
+          .finally(()=>{if(detached)this.closeDeliveries.delete(settlement.channelId);}).catch(()=>{});
+        if(detached){
+          await closeStarted;recoveryBlocked=true;
+          throw Object.assign(fail('WALLET_SETTLEMENT_PENDING'),{code:'RECONCILIATION_UNKNOWN'});
+        }
         // A failed delivery is never retried. Finality can still reveal its original outcome.
         let nextBlock = BigInt(fromBlock);
         for (;;) {
@@ -492,6 +513,9 @@ export class WalletSdkAdapter {
       rt.snapshot = async id => {
         assertActive();
         if (recoveryBlocked || verificationPending) throw fail('WALLET_AUTOMATIC_RECOVERY_REFUSED');
+        // The SDK reaches this snapshot after the verified turn, ACK and checkpoint.
+        // Keep its calibrated block wait and cooperative close alive outside the purchase loop.
+        if(draft.deferSettlement===true&&verifiedReceipt)handoffResolve();
         if ((await finalized(api, sdk)).specVersion !== plan.specVersion) throw fail('WALLET_RUNTIME_CHANGED');
         return waitRead(snapshot(id));
       };
@@ -503,20 +527,48 @@ export class WalletSdkAdapter {
         if (executionStarted || disposed) throw fail('WALLET_RUN_ALREADY_ATTEMPTED');
         executionStarted = true; approved = true;
         gateResolve();
+        let guardStopped=false, guardTimer;
+        const lifetime=new Promise((_,reject)=>{
+          const check=async()=>{
+            if(guardStopped)return;
+            try{
+              if(chainSubmitted && intent){
+                const head=await api.rpc.chain.getFinalizedHead(),header=await api.rpc.chain.getHeader(head),at=await api.at(head),raw=await at.query.computeChannel.channels(bytes(intent.channelId));
+                if(guardStopped)return;
+                if(raw.isSome){const c=raw.unwrap(),state=c.state.type;
+                  const duration=state==='PendingAck'?at.consts.computeChannel.ackWindow:c.sla?.maxDuration;
+                  const expired=['Open','PendingAck'].includes(state)&&c.openedAt&&duration&&BigInt(header.number.toString())>BigInt(c.openedAt.toString())+BigInt(duration.toString());
+                  if(expired||(state==='Closed'&&!verifiedReceipt)){guardStopped=true;const error=fail(expired?'WALLET_CHANNEL_DEADLINE_EXPIRED':'WALLET_CHANNEL_TERMINAL_OBSERVED');reject(error);abort.abort(error);return;}
+                }
+              }
+            }catch{/* A failed read cannot establish a terminal or expired channel. */}
+            if(!guardStopped)guardTimer=setTimeout(check,15000);
+          };
+          guardTimer=setTimeout(check,15000);
+        });
+        const cleanup=async()=>{guardStopped=true;clearTimeout(guardTimer);this.backgroundSessions.delete(cleanup);await forceDispose();};
+        const completion=Promise.race([outcome,lifetime]);
         try {
-          const result = await outcome;
+          const result = await Promise.race([completion,...(draft.deferSettlement===true?[handoff.then(()=>({paymentPending:true}))]:[])]);
+          if(result.paymentPending){handedOff=true;this.backgroundSessions.add(cleanup);void completion.catch(()=>{}).finally(cleanup).catch(()=>{});return {reply:new TextDecoder().decode(sdk.decodeTextTurnOutput(verifiedReceipt.output)),settlementVerification:'PENDING'};}
           if (!observation || observation.classification !== 'SETTLED') throw fail('WALLET_SETTLEMENT_UNKNOWN');
           return { ...result, settlementVerification: 'FINALIZED_EXACT', observation: projectObservation(observation) };
         }
-        finally { await dispose(); }
+        finally { if(!handedOff)await cleanup(); }
       }, dispose, reconcile: () => this.reconcile({ intent, claim }) };
     } catch (error) { await dispose(); throw error; }
   }
-  async reconcile({ intent, claim, locateClosed = true }) {
+  async reconcile({ intent, claim, submission, locateClosed = true }) {
     const { sdk, api } = await this.connection();
     try {
       const closedBlock = locateClosed ? await findClosedBlock({api, intent}) : undefined;
-      return projectObservation(await inspectFinalized({ api, sdk, intent: closedBlock === undefined ? intent : {...intent, scanFrom: closedBlock}, claim }));
+      const result=projectObservation(await inspectFinalized({ api, sdk, intent: closedBlock === undefined ? intent : {...intent, scanFrom: closedBlock}, claim }));
+      if(result.channelState==='MISSING'&&decimal.test(submission?.eraBirth??'')&&submission?.eraPeriod==='64'&&decimal.test(submission?.accountNonce??'')&&BigInt(result.finalizedBlock)>BigInt(submission.eraBirth)+64n){
+        const head=await api.rpc.chain.getBlockHash(BigInt(result.finalizedBlock)),at=await api.at(head),account=await at.query.system.account(intent.agent);
+        const nonce=account.nonce?.toString();
+        if(decimal.test(nonce??'')&&BigInt(nonce)>BigInt(submission.accountNonce)){result.originalSubmissionCannotLand=true;result.finalizedAccountNonce=nonce;result.submissionTxHash=submission.txHash;}
+      }
+      return result;
     }
     finally { await api.disconnect(); }
   }
@@ -536,11 +588,12 @@ export async function inspectFinalized({ api, sdk, intent, claim }) {
   const rawChannel = await waitRead(view.at.query.computeChannel.channels(bytes(intent.channelId)));
   const state = rawChannel.isSome ? rawChannel.unwrap().state.type : 'MISSING';
   const pending = { classification: 'UNKNOWN', channelId: intent.channelId, channelState: state, finalizedBlock: view.block.toString() };
-  if (rawChannel.isSome) {const c=rawChannel.unwrap();if(c.openedAt && c.sla?.maxDuration) pending.channelDeadlineBlock=(BigInt(c.openedAt.toString())+BigInt(c.sla.maxDuration.toString())).toString();}
+  if (rawChannel.isSome) {const c=rawChannel.unwrap();const duration=state==='PendingAck'?view.at.consts.computeChannel.ackWindow:c.sla?.maxDuration;if(c.openedAt && duration) pending.channelDeadlineBlock=(BigInt(c.openedAt.toString())+BigInt(duration.toString())).toString();}
   if (start < first || start > view.block) return { ...pending, reason: 'HISTORY_WINDOW_UNAVAILABLE' };
   // An unclosed finalized channel cannot already have a finalized settlement or
   // refund. Report its state directly instead of scanning thousands of old blocks.
-  if (state === 'PendingAck' || state === 'Open') return { ...pending, reason: 'EXACT_TERMINAL_EVENT_NOT_OBSERVED' };
+  if (state === 'MISSING') return { ...pending, reason: 'CHANNEL_NOT_OBSERVED' };
+  if (state === 'PendingAck' || state === 'Open' || state === 'Settling') return { ...pending, reason: 'EXACT_TERMINAL_EVENT_NOT_OBSERVED' };
   const eventKey = api.query?.system?.events?.key?.();
   const channelBytes = intent.channelId.slice(2).toLowerCase();
   for (; start <= view.block; start += 8n) {
@@ -559,12 +612,25 @@ export async function inspectFinalized({ api, sdk, intent, claim }) {
         || !sameBytes(event.data[0], intent.channelId)) continue;
       if (!phase.isApplyExtrinsic) throw fail('WALLET_SETTLEMENT_MISMATCH');
       const block = await waitRead(api.rpc.chain.getBlock(page.blockHash));
-      const tx = block.block.extrinsics[phase.asApplyExtrinsic.toNumber()]; const call = tx.method;
+      const tx = block.block.extrinsics[phase.asApplyExtrinsic.toNumber()];
+      const call = matchingChannelCall(tx.method,event.method==='Settled'?'settle':event.method==='TimedOutRefunded'?'timeout':'expireForceOpen',intent.channelId)
+        ??(event.method==='Settled'?matchingChannelCall(tx.method,'finalize',intent.channelId):null);
+      if(!call)throw fail('WALLET_SETTLEMENT_MISMATCH');
       const result = { finalizedBlock: page.height.toString(), blockHash: page.blockHash.toHex(), txHash: tx.hash.toHex(), channelId: intent.channelId };
       if (event.method !== 'Settled') {
         const expected = event.method === 'TimedOutRefunded' ? 'timeout' : 'expireForceOpen';
         if (call.section !== 'computeChannel' || call.method !== expected || !sameBytes(call.args[0], intent.channelId)) throw fail('WALLET_SETTLEMENT_MISMATCH');
         return { ...result, classification: 'REFUNDED', terminalEvent: event.method, refundedRaw: refundAmount(event) };
+      }
+      if(call.method==='finalize'){
+        const priorHash=await api.rpc.chain.getBlockHash(page.height-1n),prior=await api.at(priorHash),stored=await prior.query.computeChannel.channels(bytes(intent.channelId));
+        const channel=stored.isSome?stored.unwrap():null,settling=channel?.state.type==='Settling'?channel.state.asSettling:null;
+        if(!tx.isSigned||!settling||event.data[4].isTrue||normalizeAddress(sdk,channel.agent.toString())!==normalizeAddress(sdk,intent.agent)
+          ||normalizeAddress(sdk,channel.miner.toString())!==normalizeAddress(sdk,intent.miner)
+          ||!sameBytes(channel.modelHash,intent.modelHash)||channel.escrow.toString()!==intent.escrow
+          ||settling.claimedGn.toString()!==event.data[3].toString()
+          ||(claim&&(!sameBytes(settling.finalRoot,claim.finalRoot)||settling.claimedGn.toString()!==String(claim.aggregateGn))))throw fail('WALLET_SETTLEMENT_MISMATCH');
+        return {...result,classification:'SETTLED',terminalEvent:'Settled',minerPaidRaw:event.data[1].toString(),burnedRaw:event.data[2].toString(),aggregateGn:event.data[3].toString(),cooperative:false};
       }
       if (!claim || call.section !== 'computeChannel' || call.method !== 'settle' || !tx.isSigned
         || normalizeAddress(sdk, tx.signer.toString()) !== normalizeAddress(sdk, intent.miner)
@@ -615,6 +681,15 @@ export async function findClosedBlock({api,intent}) {
     if(value.isSome&&value.unwrap().state.type==='Closed')high=middle;else low=middle+1n;
   }
   return low.toString();
+}
+
+/** utility batches retain the signer and ApplyExtrinsic index of their inner calls. */
+export function matchingChannelCall(call,method,channelId,depth=0){
+  if(depth>4)return null;
+  if(call.section==='computeChannel'&&call.method===method&&sameBytes(call.args[0],channelId))return call;
+  if(call.section!=='utility'||!['batch','batchAll','forceBatch'].includes(call.method))return null;
+  const matches=Array.from(call.args[0]).map(inner=>matchingChannelCall(inner,method,channelId,depth+1)).filter(Boolean);
+  return matches.length===1?matches[0]:null;
 }
 
 function refundAmount(event){
