@@ -200,7 +200,7 @@ test('a verified response awaiting background settlement is retained without rep
  assert.equal(result.status,'VERIFIED_PAYMENT_PENDING');assert.equal(result.output,'3');assert.ok(result.privateReceipt);assert.notEqual(result.settlementVerification,'FINALIZED_EXACT');
 });
 test('all six engineering workloads provide sizable datasets and reject incorrect computed results',()=>{
- for(let category=0;category<6;category++){const task=randomTask({category});assert.equal(task.workloadVersion,2);assert.ok(task.prompt.length>1500);assert.equal(task.maxTokens,700);assert.ok(task.prompt.endsWith('/no_think'));assert.equal(assessOutput(task,JSON.stringify({result:{wrong:1},analysis:'wrong'})).correct,false);}
+ for(let category=0;category<6;category++){const task=randomTask({category});assert.equal(task.workloadVersion,3);assert.ok(task.prompt.length>1500);assert.ok(Buffer.byteLength(task.prompt)<128*1024);assert.equal(task.maxTokens,700);assert.ok(task.prompt.endsWith('/no_think'));assert.equal(assessOutput(task,JSON.stringify({result:{wrong:1},analysis:'wrong'})).correct,false);}
 });
 
 test('an exact finalized opening rejection releases routing without pretending it was inference or payment',async t=>{

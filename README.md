@@ -345,3 +345,10 @@ Every recovery broadcast is journaled before submission. An uncertain transactio
 Finality verification recognizes matching compute-channel calls nested inside `utility.batch`, `utility.batchAll` and `utility.forceBatch`. Each result still requires its own channel, exact terminal event, transaction index, signer and receipt; a batch or Closed storage value alone is not a successful payment.
 
 Consumed offers are checked at finalized heads before and after endpoint proof. A consumed cheap quote falls through to the next verified quote from the same price comparison, avoiding another complete directory scan and unfunded SDK preparation. The signing-time nonce check still handles the remaining inclusion race.
+
+
+### Work measurement after runtime 1014057
+
+`G_n` is measured from the registered model architecture and the real prompt and generated token counts. A task's semantic difficulty is not a separate multiplier. The version 3 benchmark pool uses larger ledger, incident, inventory, dependency and reliability datasets while retaining the 700-token output ceiling. Escrow remains the selected minimum plus 10 percent; increasing escrow alone does not increase delivered work.
+
+Agent voucher issuance observed after runtime 1014057 is compute-capped. At block 1497295, a 1.1 FLOP cooperative payment with 95,357 `G_n` minted 0.001907140000000001 Agent units, matching the model price of 20,000,000,000 raw units per `G_n` plus the one-raw-unit turn base. Historical pre-upgrade balances and final Mainnet conversion are separate accounting questions. Read the current channel/model price and exact finalized issuance rather than assuming one voucher per FLOP paid.
