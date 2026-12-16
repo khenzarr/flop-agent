@@ -7,6 +7,7 @@ import * as crypto from '@polkadot/util-crypto';
 import * as util from '@polkadot/util';
 import { WalletSdkAdapter, WALLET_RPC, WALLET_SDK_VERSION } from '../src/protocol/wallet-sdk.mjs';
 import { TESTNET_GENESIS } from '../src/protocol/constants.mjs';
+import { randomTask } from '../src/tasks.mjs';
 import { classifyWalletFailure } from '../src/protocol/errors.mjs';
 import { createMinerFetch } from '../src/protocol/wallet-network.mjs';
 
@@ -49,7 +50,7 @@ function fixturePair(seed) {
     sign: payload => `0x${Buffer.from([1, ...crypto.sr25519Sign(payload, pair)]).toString('hex')}` };
 }
 
-function protocolHarness({ offered = false, corruptReceipt = false, postFailure, malformedOpen = false, pendingAck = false, wireTurnDelayMs,
+function protocolHarness({ prompt = 'A synthetic public task.', offered = false, corruptReceipt = false, postFailure, malformedOpen = false, pendingAck = false, wireTurnDelayMs,
   visibilityFailures = 0, openFailureBody, openAttemptsChanged, wireDelayPhase, wireDelayMs,
   holdCloseResponse = false, expiredDuringTurn = false, closeExpires = false, closeReadFailure = false, closeReportedTxHash = settleHash, usedOfferNonce=false,holdSettlementSnapshot=false,reuseConnection = false, rawSigning = false } = {}) {
   const funding = fixturePair(71); const miner = fixturePair(72);
@@ -204,7 +205,7 @@ function protocolHarness({ offered = false, corruptReceipt = false, postFailure,
         const envelope = cc.decodeChatTurnEnvelope(input);
         assert.equal(envelope.model, identity.requestedSlug);
         assert.equal(envelope.max_tokens, 700, 'the authenticated /session/turn payload reaches the miner below its 1000-token guidance');
-        assert.deepEqual(envelope.messages, [{ role: 'user', content: 'A synthetic public task.' }]);
+        assert.deepEqual(envelope.messages, [{ role: 'user', content: prompt }]);
         return { output: new TextEncoder().encode(reply), promptTokens: 2n, generatedTokens: 2n,
           finishReason: 'stop', modelIdentity: identity };
       } }, { input: raw(body.input) });
@@ -276,7 +277,7 @@ function protocolHarness({ offered = false, corruptReceipt = false, postFailure,
     signPayload: async () => ({ id: 1, signature: funding.sign(crypto.blake2AsU8a(encodedPayload, 256)) }),
     saveVerified: async (receipt, claim, savedReply) => { counts.saved.push({ receipt, claim, reply: savedReply }); counts.timeline.push('save-verified'); } };
   const draft = { address: funding.address, miner: miner.address, endpoint, model: identity.requestedSlug,
-    prompt: 'A synthetic public task.', maxCostRaw: '2000', maxFeeRaw: '100', ...(offered?{opening:'offer',offerSignature:hex(offerSignature),offerNonce:'9',indexerUrl:'https://fixture-indexer.example'}:{}) };
+    prompt, maxCostRaw: '2000', maxFeeRaw: '100', ...(offered?{opening:'offer',offerSignature:hex(offerSignature),offerNonce:'9',indexerUrl:'https://fixture-indexer.example'}:{}) };
   return { adapter, hooks, draft, counts, whenTurnStarted, waitForDelayedRequest, getIntent: () => privateIntent };
 }
 
@@ -564,4 +565,20 @@ test('a consumed offer is reselected before signing or broadcasting', {timeout:1
 
 test('verified checkpoint hands off before the SDK calibrated block wait without closing early', {timeout:15000},async t=>{
  const h=protocolHarness({offered:true,holdSettlementSnapshot:true});h.draft.deferSettlement=true;const p=await h.adapter.prepare(h.draft,h.hooks);const result=await p.execute();assert.equal(result.settlementVerification,'PENDING');assert.equal(result.reply,reply);assert.equal(h.counts.posts.includes('/session/checkpoint'),true);assert.equal(h.counts.posts.includes('/session/close'),false);assert.equal(h.adapter.backgroundSessions.size,1);await p.dispose();assert.equal(h.adapter.backgroundSessions.size,1);await h.adapter.closeConnection();assert.equal(h.adapter.backgroundSessions.size,0);assert.equal(h.counts.broadcasts,1);
+});
+
+test('every generated benchmark completes the signed transport flow within the text budget', { timeout: 30000 }, async () => {
+  for (let category = 0; category < 6; category++) {
+    const task = randomTask({ category });
+    const h = protocolHarness({ prompt: task.prompt });
+    const prepared = await h.adapter.prepare({ ...h.draft, maxTokens: task.maxTokens }, h.hooks);
+    try {
+      assert.equal(h.counts.signatures, 0, 'preparation must not authorize a transaction');
+      const outcome = await prepared.execute();
+      assert.equal(outcome.settlementVerification, 'FINALIZED_EXACT', task.kind);
+      assert.deepEqual(h.counts.posts, ['/session/open', '/session/turn', '/session/ack', '/session/checkpoint', '/session/close'], task.kind);
+      assert.equal(h.counts.signatures, 1);
+      assert.equal(h.counts.broadcasts, 1);
+    } finally { await prepared.dispose(); }
+  }
 });
