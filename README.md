@@ -6,7 +6,7 @@ A standalone Windows agent that discovers serving miners, runs test tasks and re
 
 ![FLOP Agent workflow: discover, verify, price, run and record](docs/images/workflow.svg)
 
-> Current scope: Windows PowerShell 5.1/7, Node.js 22+, SDK 0.16.0 and a dedicated Linux VPS service. Signed-offer sessions and exact finalized settlement have been verified on Testnet. Miner availability and faucet acceptance remain external dependencies.
+> Current scope: Windows PowerShell 5.1/7, Node.js 22+, SDK 0.17.2 and a dedicated Linux VPS service. Signed-offer sessions and exact finalized settlement have been verified on Testnet. Miner availability and faucet acceptance remain external dependencies.
 
 ## What it does
 
@@ -188,6 +188,8 @@ Keep PowerShell running. The runner serializes wallet submissions and generates 
 
 Continuous operation has no faucet-based spending cadence or extra delay between completed jobs. It selects the next affordable offer immediately; faucet eligibility checks run independently. A saved pacing timestamp from an older version no longer pauses purchases.
 
+Continuous discovery compares prices in rotating batches of six by default and uses the cheapest ready, signed offer in the first usable batch. Empty or stale batches fall through to the rest of the configured round. `continuous.quoteBatchSize` controls this tradeoff; set it to the round size to compare the entire round before choosing. Optional analytics refresh in the background, while signatures, expiry, capacity and fresh nonce checks remain mandatory. `continuous.pricingConcurrency` defaults to four.
+
 In continuous mode, purchases use the exact inspected signed offer. The miner has already consented to these terms, so opening does not wait for a separate force acknowledgement. The agent persists the expected channel before signing and refuses a changed offer before broadcasting; it does not fall back to a force-open.
 
 | Setting | Default behavior |
@@ -291,7 +293,7 @@ A fresh endpoint challenge binds pinned genesis, miner account, signed-offer enc
 
 Community URLs are **not miner-signed endpoint advertisements**. The offer-key proof demonstrates enclave-key control at the reached URL.
 
-SDK 0.15.0 supports durable onPrepared only with via=force. This version uses that durable force path. Signed offers are selection/pricing references, **not accepted offer contracts**. There is no silent auto fallback. Internal imports are version-pinned and protocol-tested.
+The official SDK exposes `onPrepared` for force-open sessions. This adapter also journals the exact inspected signed-offer call before signing or broadcasting it. Continuous mode opens the inspected offer contract and checks its signature and nonce again before submission. There is no silent opening-mode fallback. Internal imports are pinned to SDK 0.17.2 and protocol-tested, including Testnet runtime 1014057.
 
 Protocol/transport were derived from the separately tested BLACKBOX integration and copied here. There are no runtime imports from the old checkout.
 

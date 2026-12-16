@@ -6,7 +6,7 @@ import { TESTNET_GENESIS } from './constants.mjs';
 import {submitSignedHttp} from './rpc.mjs';
 import {classifyWalletFailure} from './errors.mjs';
 
-export const WALLET_SDK_VERSION = '0.16.0';
+export const WALLET_SDK_VERSION = '0.17.2';
 export const WALLET_RPC = 'wss://testnet.flop.network/';
 const OPEN_VISIBILITY_INTERVAL_MS = 2000;
 const hex32 = /^0x[0-9a-f]{64}$/i;

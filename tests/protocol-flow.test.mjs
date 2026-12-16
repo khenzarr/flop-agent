@@ -411,7 +411,7 @@ test('a finality read failure retains its primary cause without SDK recovery or 
 });
 
 test('pinned real SDK composes wallet funding, authenticated turn verification and exact finalized cooperative settlement', { timeout: 15000 }, async t => {
-  assert.equal(WALLET_SDK_VERSION, '0.16.0');
+  assert.equal(WALLET_SDK_VERSION, '0.17.2');
   const h = protocolHarness(); const prepared = await h.adapter.prepare(h.draft, h.hooks);
   t.after(() => prepared.dispose());
   assert.equal(h.counts.signatures, 0); assert.equal(h.counts.broadcasts, 0); assert.deepEqual(h.counts.posts, []);
@@ -507,10 +507,11 @@ test('a malformed successful miner open response retains its fixed primary failu
 });
 
 
-test('installed official SDK admits current Testnet runtime 1014049 and refuses unqualified versions',async()=>{
+test('installed official SDK admits current Testnet runtimes 1014049 and 1014057 and refuses unqualified versions',async()=>{
  const runtime=await import(new URL('./runtime-compatibility.js',import.meta.resolve('@flop-labs/sdk')));
  assert.doesNotThrow(()=>runtime.assertSupportedSpecVersion(1014047));
  assert.doesNotThrow(()=>runtime.assertSupportedSpecVersion(1014049));
+ assert.doesNotThrow(()=>runtime.assertSupportedSpecVersion(1014057));
  assert.throws(()=>runtime.assertSupportedSpecVersion(1014048));
  assert.throws(()=>runtime.assertSupportedSpecVersion(1014046));
 });

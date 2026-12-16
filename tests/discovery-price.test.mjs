@@ -29,7 +29,7 @@ function fixture(items,{limit=100}={}){
   verifyProof:value=>value,
  };
  const emit=[];
- return {records,counters,config,run:()=>discover({adapter,config,root:'.',address:address(99),emit:e=>emit.push(e),dependencies}),emit};
+ return {records,counters,config,api,dependencies,run:()=>discover({adapter,config,root:'.',address:address(99),emit:e=>emit.push(e),dependencies}),emit};
 }
 test('selection compares miners instead of accepting first valid directory row or unsigned price hint',async()=>{
  const h=fixture([{minimum:15n*10n**18n,hint:'1'},{minimum:850n*10n**16n,hint:'999999999999999999999'},{minimum:899n*10n**16n}]);
@@ -96,4 +96,26 @@ test('a consumed cheapest offer falls through to the next verified quote in the 
 test('an offer consumed during endpoint proof also falls through without returning a stale funding candidate',async()=>{
  const h=fixture([{minimum:100n,usedAfterProof:true},{minimum:200n}]);
  assert.equal((await h.run()).miner,h.records[1].miner);assert.deepEqual(h.counters.proofs,[h.records[0].miner,h.records[1].miner]);assert.equal(h.counters.offers.length,2);
+});
+
+
+test('fast discovery returns the cheapest fresh quote in the first successful batch',async()=>{
+ const h=fixture([{minimum:300n},{minimum:200n},{minimum:400n},{minimum:100n}]);h.config.quoteBatchSize=3;
+ const row=await h.run();assert.equal(row.miner,h.records[1].miner);assert.equal(h.counters.offers.length,3);
+ assert.equal(row.selection.scope,'verified-price-batch');assert.equal(row.selection.pricedCandidates,3);
+});
+
+test('an unusable fast batch continues through the remaining pool without an empty-round retry',async()=>{
+ const h=fixture([{minimum:100n,used:true},{minimum:200n,proof:false},{minimum:400n},{minimum:300n}]);h.config.quoteBatchSize=2;
+ const row=await h.run();assert.equal(row.miner,h.records[3].miner);assert.equal(h.counters.offers.length,4);
+ assert.equal(row.selection.pricedCandidates,4);assert.equal(row.selection.verifiedQuotes,4);
+});
+
+test('shared pricing snapshot keeps official offer nonce checks pinned and fresh proof checks independent',async()=>{
+ const h=fixture([{minimum:100n},{minimum:200n},{minimum:300n}]);
+ let headReads=0,headerReads=0;const getHead=h.api.rpc.chain.getFinalizedHead,getHeader=h.api.rpc.chain.getHeader,offers=h.dependencies.listOffers;
+ h.api.rpc.chain.getFinalizedHead=async()=>{headReads++;return getHead();};h.api.rpc.chain.getHeader=async()=>{headerReads++;return getHeader();};
+ h.dependencies.listOffers=async query=>{const head=await query.api.rpc.chain.getFinalizedHead();await query.api.at(head);await query.api.rpc.chain.getHeader(head);return offers(query);};
+ const row=await h.run();assert.equal(row.miner,h.records[0].miner);
+ assert.equal(headReads,2);assert.equal(headerReads,2);
 });

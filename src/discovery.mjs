@@ -10,7 +10,7 @@ const sdkEntry=import.meta.resolve('@flop-labs/sdk');
 const {createDirectSessionRuntime}=await import(new URL('./compute-channel/direct-session-chain.js',sdkEntry));
 const admission=await import(new URL('./miner-admission.js',sdkEntry));
 
-const directoryCursors=new Map();
+const directoryCursors=new Map(),directoryRefreshes=new Map();
 export function selectScanPool(directory,config,scope='default'){
  const size=config.discoveryCandidatesPerRound;if(!config.directoryRefreshUrl||directory.length<=size)return directory.slice(0,size);
  const offset=(directoryCursors.get(scope)??0)%directory.length;directoryCursors.set(scope,(offset+size)%directory.length);return [...directory.slice(offset),...directory.slice(0,offset)].slice(0,size);
@@ -63,7 +63,14 @@ async function getDirectory(config,root){
   let seed=JSON.parse(await readFile(resolve(root,config.directoryFile),'utf8'));
   seed=directoryFromHistory(seed,await new Store(root).list());
   if(config.directoryRefreshUrl){
-   try{const response=await fetch(config.directoryRefreshUrl,{redirect:'error',signal:AbortSignal.timeout(20000)});if(response.ok){const text=await response.text();if(Buffer.byteLength(text)<=2*1024*1024)return mergeRecentDirectory(seed,JSON.parse(text));}}catch{}
+   // Analytics are discovery hints only; a slow optional feed must not stall purchases.
+   const key=root+'|'+config.directoryRefreshUrl;
+   let cached=directoryRefreshes.get(key);if(!cached){cached={checkedAt:0,body:null,pending:null};directoryRefreshes.set(key,cached);}
+   if(!cached.pending&&Date.now()-cached.checkedAt>=30000){
+    cached.checkedAt=Date.now();
+    cached.pending=(async()=>{try{const response=await fetch(config.directoryRefreshUrl,{redirect:'error',signal:AbortSignal.timeout(20000)});if(!response.ok){await response.body?.cancel();return;}const text=await response.text();if(Buffer.byteLength(text)<=2*1024*1024){const body=JSON.parse(text);if(Array.isArray(body.miners))cached.body=body;}}catch{}finally{cached.pending=null;}})();
+   }
+   if(cached.body)try{return mergeRecentDirectory(seed,cached.body);}catch{cached.body=null;}
   }
   return seed;
  }
@@ -94,7 +101,9 @@ export async function discover({adapter,config,root,address,emit=()=>{},dependen
  if(!directory.length)throw Error('NO_ENDPOINT_CANDIDATES');
  const pool=selectScanPool(directory,config,root);
  emit({event:'price-scan-started',strategy:'lowest-verified-escrow',directoryCandidates:directory.length,pricedCandidates:pool.length,concurrency:config.pricingConcurrency??4});
+ const batchSize=config.quoteBatchSize??pool.length;if(!Number.isSafeInteger(batchSize)||batchSize<1)throw Error('DISCOVERY_BATCH_INVALID');
  const {api,sdk,view}=await adapter.connection();
+ const started=Date.now();let priced=0,verified=0;
  const identities=new Map(),terms=new Map(),capacities=new Map();
  const memo=(map,key,action)=>{if(!map.has(key))map.set(key,Promise.resolve().then(action));return map.get(key);};
  try{
@@ -104,7 +113,13 @@ export async function discover({adapter,config,root,address,emit=()=>{},dependen
   const tariff=BigInt(at.consts.computeChannel.unconsentedReservationTariff.toString());
   const maximum=BigInt(at.consts.computeChannel.maxUnconsentedSessionBlocks.toString());
   if(tariff<=0n||maximum<=0n)throw Error('CAPACITY_UNAVAILABLE');
-  const quotes=(await mapConcurrent(pool,config.pricingConcurrency??4,async row=>{
+  // The SDK verifies each listing against the same finalized pricing snapshot.
+  // Fresh nonce, expiry and endpoint proof checks still run before a candidate is returned.
+  let offerHeader;
+  const offerApi={genesisHash:api.genesisHash,at:async h=>h===head?at:api.at(h),rpc:{chain:{getFinalizedHead:async()=>head,getHeader:async h=>h===head?(offerHeader??=api.rpc.chain.getHeader(head)):api.rpc.chain.getHeader(h)}}};
+  for(let offset=0;offset<pool.length;offset+=batchSize){
+  const batch=pool.slice(offset,offset+batchSize);priced+=batch.length;
+  const quotes=(await mapConcurrent(batch,config.pricingConcurrency??4,async row=>{
    try{
     const identityKey=row.model+'|'+row.modelHash+'|'+row.precision;
     const resolved=await memo(identities,identityKey,async()=>{
@@ -115,7 +130,7 @@ export async function discover({adapter,config,root,address,emit=()=>{},dependen
      return {identity,duration:runtime.maxDuration};
     });
     const {identity,duration}=resolved;
-    const listing=await memo(terms,row.miner+'|'+identityKey,()=>readOffers({api,indexerUrl:config.officialOffers,miner:row.miner,modelHash:identity.modelHash,precision:identity.precision,maxFlop:(1n<<128n)-1n}));
+    const listing=await memo(terms,row.miner+'|'+identityKey,()=>readOffers({api:offerApi,indexerUrl:config.officialOffers,miner:row.miner,modelHash:identity.modelHash,precision:identity.precision,maxFlop:(1n<<128n)-1n}));
     const pricedOffers=listing.offers.filter(s=>!s.offer.forward&&s.offer.maxDuration>=duration&&s.offer.expiry>block&&s.offer.minEscrow>0n).sort((a,b)=>compareRaw(a.offer.minEscrow,b.offer.minEscrow));
     const cheapest=pricedOffers.filter(s=>s.offer.minEscrow===pricedOffers[0]?.offer.minEscrow);
     const signed=cheapest.length?cheapest[randomInt(cheapest.length)]:undefined;
@@ -131,7 +146,8 @@ export async function discover({adapter,config,root,address,emit=()=>{},dependen
     return {...row,identity,signed,...(config.paymentFloorRaw?{paymentFloorRaw:config.paymentFloorRaw}:{}),measuredRoot:u8aToHex(identity.measuredRoot),decodePolicyHash:u8aToHex(identity.decodePolicyHash),minimumRaw:minimum.toString(),offerMinimumRaw:signed.offer.minEscrow.toString(),forceMinimumRaw:forceMinimum.toString(),escrowRaw:escrow.toString(),offerNonce:signed.offer.nonce.toString(),registryModel:identity.registryModel,registryVersion:identity.registryVersion,offerExpiry:signed.offer.expiry.toString(),offerSignature:u8aToHex(signed.minerSignature),enclaveKey:u8aToHex(signed.offer.enclaveKey)};
    }catch(error){emit({event:'candidate-unavailable',miner:row.miner,model:row.model,reason:safeReason(error)});return null;}
   })).filter(Boolean).sort((a,b)=>compareVerifiedQuotes(a,b,config.modelPreference));
-  emit({event:'price-comparison',strategy:'lowest-verified-escrow',directoryCandidates:directory.length,pricedCandidates:pool.length,verifiedQuotes:quotes.length,scope:'configured-directory-round'});
+  verified+=quotes.length;
+  emit({event:'price-comparison',strategy:'lowest-verified-escrow',directoryCandidates:directory.length,pricedCandidates:priced,verifiedQuotes:verified,scope:batchSize<pool.length?'verified-price-batch':'configured-directory-round',elapsedMs:Date.now()-started});
   for(const quote of quotes){
    try{
     const consentHead=await api.rpc.chain.getFinalizedHead(),consent=await api.at(consentHead);
@@ -145,8 +161,9 @@ export async function discover({adapter,config,root,address,emit=()=>{},dependen
     if(BigInt(quote.offerExpiry)<=latestBlock)throw Error('OFFER_EXPIRED');
     const latest=await api.at(latestHead);if((await latest.query.computeChannel.usedOfferNonces(quote.miner,BigInt(quote.offerNonce))).isSome)throw Error('OFFER_NONCE_USED');
     const {identity,signed,...candidate}=quote;
-    return {...candidate,backendModelName:proof?.model_identity?.backend_model_name,verifiedAt:new Date().toISOString(),endpointAuthorization:'signed-enclave-proof-bound-to-miner-signed-offer',opening:config.opening??'force',rewardEligibility:'UNVERIFIED',selection:{strategy:'lowest-verified-escrow',directoryCandidates:directory.length,pricedCandidates:pool.length,verifiedQuotes:quotes.length,scope:'configured-directory-round'}};
+    return {...candidate,backendModelName:proof?.model_identity?.backend_model_name,verifiedAt:new Date().toISOString(),endpointAuthorization:'signed-enclave-proof-bound-to-miner-signed-offer',opening:config.opening??'force',rewardEligibility:'UNVERIFIED',selection:{strategy:'lowest-verified-escrow',directoryCandidates:directory.length,pricedCandidates:priced,verifiedQuotes:verified,scope:batchSize<pool.length?'verified-price-batch':'configured-directory-round',elapsedMs:Date.now()-started}};
    }catch(error){emit({event:'candidate-unavailable',miner:quote.miner,model:quote.model,reason:safeReason(error)});}
+  }
   }
   throw Error('NO_VERIFIED_SERVING_MINER');
  }finally{await api.disconnect();}

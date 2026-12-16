@@ -90,9 +90,9 @@ export async function runAgent({root,config,wallet,dryRun=false,once=false,emit=
     if(continuous&&!dryRun){
      const balance=await fundingAdapter.account(wallet.address),records=await store.list();
      const maximum=BigInt(balance.spendableRaw)-BigInt(continuous.reserveRaw);
-     if(maximum<=0n){emit({event:'purchase-awaiting-refill'});if(once)break;await wait(continuous.checkSeconds*1000);continue;}
+     if(maximum<=0n){emit({event:'purchase-awaiting-refill'});if(once)break;await wait(Math.min(continuous.checkSeconds,30)*1000);continue;}
      routingPhase='continuous';
-     discoveryConfig={...config,opening:'offer',directoryFile:continuous.directoryFile,modelPreference:config.bootstrap?.modelPreference??config.modelPreference,channelDurationSeconds:continuous.channelDurationSeconds??600,discoveryCandidatesPerRound:continuous.discoveryCandidatesPerRound??12,pricingConcurrency:2,directoryRefreshUrl:continuous.directoryRefreshUrl,maximumEscrowRaw:maximum.toString(),paymentFloorRaw:config.bootstrap?.minimumEscrowRaw,excludedMiners:[...(config.excludedMiners??[]),...pendingMiners(records,wallet.address),...recentUnavailableMiners(records,wallet.address)]};
+     discoveryConfig={...config,opening:'offer',directoryFile:continuous.directoryFile,modelPreference:config.bootstrap?.modelPreference??config.modelPreference,channelDurationSeconds:continuous.channelDurationSeconds??600,discoveryCandidatesPerRound:continuous.discoveryCandidatesPerRound??12,pricingConcurrency:continuous.pricingConcurrency??4,quoteBatchSize:continuous.quoteBatchSize??6,directoryRefreshUrl:continuous.directoryRefreshUrl,maximumEscrowRaw:maximum.toString(),paymentFloorRaw:config.bootstrap?.minimumEscrowRaw,excludedMiners:[...(config.excludedMiners??[]),...pendingMiners(records,wallet.address),...recentUnavailableMiners(records,wallet.address)]};
      pendingFundingRaw=null;pendingFundingId=null;
     }
     if(config.bootstrap?.enabled&&!continuous){
