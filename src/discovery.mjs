@@ -4,6 +4,7 @@ import {resolve} from 'node:path';
 import {decodeAddress,encodeAddress} from '@polkadot/util-crypto';
 import {u8aToHex} from '@polkadot/util';
 import {Store} from './store.mjs';
+import {benchmarkCalibration, benchmarkFits, benchmarkWorkBound} from './benchmark.mjs';
 import {listDirectSessionOffers} from '@flop-labs/sdk';
 import {createMinerFetch,normalizeMinerEndpoint} from './protocol/wallet-network.mjs';
 const sdkEntry=import.meta.resolve('@flop-labs/sdk');
@@ -23,7 +24,7 @@ export function verifyEndpointEvidence(proof,expected,identity){
 }
 const accountKey=value=>Buffer.from(decodeAddress(value)).toString('hex');
 const compareRaw=(a,b)=>a<b?-1:a>b?1:0;
-const safeReason=error=>new Set(['MODEL_IDENTITY_MISMATCH','NO_VERIFIED_OFFER','ENDPOINT_PROOF_INVALID','CAPACITY_UNAVAILABLE','OFFER_EXPIRED','OFFER_NONCE_USED','BOOTSTRAP_PRICE_TOO_HIGH','WALLET_BUDGET_TOO_LOW']).has(error?.message)?error.message:'PROVIDER_UNAVAILABLE';
+const safeReason=error=>new Set(['MODEL_IDENTITY_MISMATCH','NO_VERIFIED_OFFER','ENDPOINT_PROOF_INVALID','CAPACITY_UNAVAILABLE','OFFER_EXPIRED','OFFER_NONCE_USED','BOOTSTRAP_PRICE_TOO_HIGH','WALLET_BUDGET_TOO_LOW','BENCHMARK_MODEL_ARCH_UNVERIFIED','BENCHMARK_CAPACITY_TOO_LOW','BENCHMARK_CONTEXT_TOO_LARGE']).has(error?.message)?error.message:'PROVIDER_UNAVAILABLE';
 export function normalizeDirectory(body,config){
  if(!Array.isArray(body?.data))throw Error('DIRECTORY_INVALID');
  const excluded=new Set((config.excludedMiners??[]).map(value=>{try{return accountKey(value);}catch{return '';}}));
@@ -85,13 +86,14 @@ async function mapConcurrent(values,limit,work){
 }
 export function compareVerifiedQuotes(a,b,modelPreference=[]){
  return compareRaw(BigInt(a.escrowRaw),BigInt(b.escrowRaw))
+  ||compareRaw(BigInt(b.workloadGnUpperBound??0),BigInt(a.workloadGnUpperBound??0))
   ||modelPreference.indexOf(a.model)-modelPreference.indexOf(b.model)||a.key.localeCompare(b.key);
 }
 /** Price every candidate in the configured directory-round, then probe endpoints cheapest-first.
  * Directory amounts are never used as prices: only the SDK-verified official terms and chain floor count.
  * Dependencies permit deterministic provider fixtures; production always uses the official SDK defaults.
  */
-export async function discover({adapter,config,root,address,emit=()=>{},dependencies={}}){
+export async function discover({adapter,config,root,address,task,emit=()=>{},dependencies={}}){
  const readDirectory=dependencies.getDirectory??getDirectory;
  const createRuntime=dependencies.createRuntime??createDirectSessionRuntime;
  const readOffers=dependencies.listOffers??listDirectSessionOffers;
@@ -104,7 +106,8 @@ export async function discover({adapter,config,root,address,emit=()=>{},dependen
  const batchSize=config.quoteBatchSize??pool.length;if(!Number.isSafeInteger(batchSize)||batchSize<1)throw Error('DISCOVERY_BATCH_INVALID');
  const {api,sdk,view}=await adapter.connection();
  const started=Date.now();let priced=0,verified=0;
- const identities=new Map(),terms=new Map(),capacities=new Map();
+ const identities=new Map(),terms=new Map(),capacities=new Map(),workBounds=new Map(),calibrations=new Map();
+ const longBenchmark=task?.workloadVersion===4;
  const memo=(map,key,action)=>{if(!map.has(key))map.set(key,Promise.resolve().then(action));return map.get(key);};
  try{
   const head=view?.head??await api.rpc.chain.getFinalizedHead();
@@ -131,7 +134,15 @@ export async function discover({adapter,config,root,address,emit=()=>{},dependen
     });
     const {identity,duration}=resolved;
     const listing=await memo(terms,row.miner+'|'+identityKey,()=>readOffers({api:offerApi,indexerUrl:config.officialOffers,miner:row.miner,modelHash:identity.modelHash,precision:identity.precision,maxFlop:(1n<<128n)-1n}));
-    const pricedOffers=listing.offers.filter(s=>!s.offer.forward&&s.offer.maxDuration>=duration&&s.offer.expiry>block&&s.offer.minEscrow>0n).sort((a,b)=>compareRaw(a.offer.minEscrow,b.offer.minEscrow));
+    let pricedOffers=listing.offers.filter(s=>!s.offer.forward&&s.offer.maxDuration>=duration&&s.offer.expiry>block&&s.offer.minEscrow>0n);
+    if(!pricedOffers.length)throw Error('NO_VERIFIED_OFFER');
+    const workBound=longBenchmark ? await memo(workBounds,identityKey,()=>benchmarkWorkBound(at,identity,task)) : undefined;
+    if(workBound!==undefined){
+      const calibration=await memo(calibrations,row.miner,()=>benchmarkCalibration(at,row.miner,block));
+      pricedOffers=pricedOffers.filter(({offer})=>benchmarkFits(calibration,config.opening==='offer'?offer.maxDuration:duration,workBound));
+      if(!pricedOffers.length)throw Error('BENCHMARK_CAPACITY_TOO_LOW');
+    }
+    pricedOffers.sort((a,b)=>compareRaw(a.offer.minEscrow,b.offer.minEscrow));
     const cheapest=pricedOffers.filter(s=>s.offer.minEscrow===pricedOffers[0]?.offer.minEscrow);
     const signed=cheapest.length?cheapest[randomInt(cheapest.length)]:undefined;
     if(!signed)throw Error('NO_VERIFIED_OFFER');
@@ -143,7 +154,7 @@ export async function discover({adapter,config,root,address,emit=()=>{},dependen
     if(config.paymentFloorRaw&&minimum<BigInt(config.paymentFloorRaw))minimum=BigInt(config.paymentFloorRaw);
     const escrow=markupMinimum(minimum);
     if(config.maximumEscrowRaw&&escrow>BigInt(config.maximumEscrowRaw))throw Error('WALLET_BUDGET_TOO_LOW');
-    return {...row,identity,signed,...(config.paymentFloorRaw?{paymentFloorRaw:config.paymentFloorRaw}:{}),measuredRoot:u8aToHex(identity.measuredRoot),decodePolicyHash:u8aToHex(identity.decodePolicyHash),minimumRaw:minimum.toString(),offerMinimumRaw:signed.offer.minEscrow.toString(),forceMinimumRaw:forceMinimum.toString(),escrowRaw:escrow.toString(),offerNonce:signed.offer.nonce.toString(),registryModel:identity.registryModel,registryVersion:identity.registryVersion,offerExpiry:signed.offer.expiry.toString(),offerSignature:u8aToHex(signed.minerSignature),enclaveKey:u8aToHex(signed.offer.enclaveKey)};
+    return {...row,identity,signed,...(workBound===undefined?{}:{workloadGnUpperBound:workBound.toString()}),...(config.paymentFloorRaw?{paymentFloorRaw:config.paymentFloorRaw}:{}),measuredRoot:u8aToHex(identity.measuredRoot),decodePolicyHash:u8aToHex(identity.decodePolicyHash),minimumRaw:minimum.toString(),offerMinimumRaw:signed.offer.minEscrow.toString(),forceMinimumRaw:forceMinimum.toString(),escrowRaw:escrow.toString(),offerNonce:signed.offer.nonce.toString(),registryModel:identity.registryModel,registryVersion:identity.registryVersion,offerExpiry:signed.offer.expiry.toString(),offerSignature:u8aToHex(signed.minerSignature),enclaveKey:u8aToHex(signed.offer.enclaveKey)};
    }catch(error){emit({event:'candidate-unavailable',miner:row.miner,model:row.model,reason:safeReason(error)});return null;}
   })).filter(Boolean).sort((a,b)=>compareVerifiedQuotes(a,b,config.modelPreference));
   verified+=quotes.length;

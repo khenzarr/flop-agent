@@ -50,7 +50,7 @@ function fixturePair(seed) {
     sign: payload => `0x${Buffer.from([1, ...crypto.sr25519Sign(payload, pair)]).toString('hex')}` };
 }
 
-function protocolHarness({ prompt = 'A synthetic public task.', offered = false, corruptReceipt = false, postFailure, malformedOpen = false, pendingAck = false, wireTurnDelayMs,
+function protocolHarness({ prompt = 'A synthetic public task.', maxTokens = 700, offered = false, corruptReceipt = false, postFailure, malformedOpen = false, pendingAck = false, wireTurnDelayMs,
   visibilityFailures = 0, openFailureBody, openAttemptsChanged, wireDelayPhase, wireDelayMs,
   holdCloseResponse = false, expiredDuringTurn = false, closeExpires = false, closeReadFailure = false, closeReportedTxHash = settleHash, usedOfferNonce=false,holdSettlementSnapshot=false,reuseConnection = false, rawSigning = false } = {}) {
   const funding = fixturePair(71); const miner = fixturePair(72);
@@ -204,7 +204,7 @@ function protocolHarness({ prompt = 'A synthetic public task.', offered = false,
       generatedReceipt = await host.serveTurn({ infer: async input => {
         const envelope = cc.decodeChatTurnEnvelope(input);
         assert.equal(envelope.model, identity.requestedSlug);
-        assert.equal(envelope.max_tokens, 700, 'the authenticated /session/turn payload reaches the miner below its 1000-token guidance');
+        assert.equal(envelope.max_tokens, maxTokens, 'the output budget reaches the authenticated turn');
         assert.deepEqual(envelope.messages, [{ role: 'user', content: prompt }]);
         return { output: new TextEncoder().encode(reply), promptTokens: 2n, generatedTokens: 2n,
           finishReason: 'stop', modelIdentity: identity };
@@ -570,7 +570,7 @@ test('verified checkpoint hands off before the SDK calibrated block wait without
 test('every generated benchmark completes the signed transport flow within the text budget', { timeout: 30000 }, async () => {
   for (let category = 0; category < 6; category++) {
     const task = randomTask({ category });
-    const h = protocolHarness({ prompt: task.prompt });
+    const h = protocolHarness({ prompt: task.prompt, maxTokens: task.maxTokens });
     const prepared = await h.adapter.prepare({ ...h.draft, maxTokens: task.maxTokens }, h.hooks);
     try {
       assert.equal(h.counts.signatures, 0, 'preparation must not authorize a transaction');

@@ -1,39 +1,164 @@
-import {randomInt,randomUUID} from 'node:crypto';
-const canonical=v=>JSON.stringify(v&&typeof v==='object'&&!Array.isArray(v)?Object.fromEntries(Object.keys(v).sort().map(k=>[k,JSON.parse(canonical(v[k]))])):Array.isArray(v)?v.map(x=>JSON.parse(canonical(x))):v);
-export function randomTask({category=randomInt(6)}={}){
- const id=randomUUID(),rows=[],maxTokens=700;let kind,question,result;
- if(category===0){
-  kind='ledger-reconciliation';const totals=Array(8).fill(0),counts=Array(8).fill(0);
-  for(let i=0;i<480;i++){const department=randomInt(8),amountCents=randomInt(100,90000),direction=randomInt(3)?'credit':'debit';rows.push({id:i+1,department,amountCents,direction});totals[department]+=direction==='credit'?amountCents:-amountCents;counts[department]++;}
-  result={netCents:totals,entryCounts:counts};question='Reconcile this synthetic multi-department ledger using exact integer cents and debit signs. Compute netCents and entryCounts arrays for departments 0 through 7. Include a worked reconciliation for each department and cross-check that counts sum to the number of entries. Explain the audit checks you applied';
- }else if(category===1){
-  kind='dependency-critical-path';const finish=[];
-  for(let i=0;i<72;i++){const duration=randomInt(2,45),dependencies=[...new Set(Array.from({length:i?randomInt(1,4):0},()=>randomInt(i)))].sort((a,b)=>a-b);rows.push({id:i,duration,dependencies});finish[i]=duration+Math.max(0,...dependencies.map(j=>finish[j]));}
-  result={earliestFinish:finish,makespan:Math.max(...finish)};question='Analyze this build dependency DAG with unlimited parallel workers. Compute earliestFinish for every task in id order and the total makespan. Explain the critical path, the recurrence, the topological ordering, and why shared dependencies must not be double-counted. Give a feasible schedule and validation checks';
- }else if(category===2){
-  kind='resource-optimization';const capacity=randomInt(80,121),dp=Array(capacity+1).fill(0);
-  for(let i=0;i<48;i++){const cost=randomInt(3,30),value=randomInt(10,180);rows.push({id:i,cost,value});for(let c=capacity;c>=cost;c--)dp[c]=Math.max(dp[c],dp[c-cost]+value);}
-  result={capacity,optimalValue:dp[capacity]};question=`Solve a 0/1 resource allocation problem with capacity ${capacity}. Each item can be selected at most once. Return capacity and optimalValue. Explain a dynamic programming solution, reconstruct an optimal set of item IDs, show its cost and value totals, compare against value-per-cost greedy, and describe edge-case tests`;
- }else if(category===3){
-  kind='incident-analysis';const counts=Array(6).fill(0),errorCounts=Array(6).fill(0),latencySums=Array(6).fill(0);
-  for(let i=0;i<480;i++){const service=randomInt(6),latencyMs=randomInt(5,1900),status=randomInt(5)?200:503;rows.push({requestId:i,service,latencyMs,status});counts[service]++;latencySums[service]+=latencyMs;if(status===503)errorCounts[service]++;}
-  result={counts,errorCounts,latencySums};question='Analyze these synthetic service incident records. Compute counts, errorCounts for HTTP 503, and latencySums for services 0 through 5. Identify the worst services by error rate and mean latency, distinguishing correlation from root cause. Propose concrete diagnostics, mitigations, and a validation plan with measurable success criteria';
- }else if(category===4){
-  kind='inventory-forecast';const stock=Array.from({length:12},()=>randomInt(100,500)),initial=[...stock];
-  for(let i=0;i<448;i++){const sku=randomInt(12),units=randomInt(1,18),action=randomInt(3)?'ship':'receive';rows.push({sequence:i,sku,units,action});stock[sku]+=action==='ship'?-units:units;}
-  result={endingStock:stock,reorderSkus:stock.flatMap((n,i)=>n<120?[i]:[])};question=`Audit this synthetic warehouse event stream with initial stock ${JSON.stringify(initial)}. Compute endingStock for SKUs 0 through 11 and sorted reorderSkus with ending stock strictly below 120. Show conservation checks, identify data quality risks, and design an idempotent event-processing implementation and a test plan`;
- }else{
-  kind='reliability-design';const services=Array.from({length:72},(_,id)=>({id,requests:randomInt(5000,20000),failures:randomInt(0,80),capacityPerWorker:randomInt(80,200)}));rows.push(...services);
-  result={minimumWorkers:services.map(s=>Math.ceil(s.requests/s.capacityPerWorker)),totalRequests:services.reduce((n,s)=>n+s.requests,0)};question='Prepare a capacity and reliability design review for this synthetic workload. For each service compute minimumWorkers to handle the entire request batch in one interval, ignoring failures for capacity. Compute totalRequests. Then design a queue, retry policy with idempotency, backpressure, failure isolation, observability, and rollout tests. Explain trade-offs and show examples of state transitions';
- }
- const prompt=`You are solving a reproducible engineering benchmark using synthetic public data. Perform the actual calculations rather than repeating the input. ${question}. Return a JSON object with exactly two keys: result and analysis. result must have the requested fields and numerical values; analysis must explain the method, worked checks, and conclusions in approximately 120 to 220 words. Use no tools or network access. Do not include the input dataset in the output.\n\nDataset\n${JSON.stringify(rows)}\n\n/no_think`;
- return {id,kind,prompt,maxTokens,expected:JSON.stringify(result),assessmentMode:'result-json',workloadVersion:3,inputRows:rows.length};
+import { randomInt, randomUUID } from 'node:crypto';
+
+const TABLE_BYTES = 28 * 1024;
+const MAX_OUTPUT_TOKENS = 1000;
+
+function table(header, nextRow) {
+  const rows = [header];
+  let bytes = header.length;
+  while (bytes < TABLE_BYTES) {
+    const row = nextRow(rows.length).join(',');
+    rows.push(row);
+    bytes += row.length + 1;
+  }
+  return { csv: rows.join('\n'), rowCount: rows.length - 1 };
 }
-export function assessOutput(task,reply){
- if(typeof reply!=='string')return {format:'unverified',correct:false};
- const text=reply.trim();let correct=text===task.expected;
- if(task.assessmentMode==='result-json'){
-  try{const got=JSON.parse(text.replace(/^```(?:json)?\s*/,'').replace(/\s*```$/,''));correct=canonical(got.result)===canonical(JSON.parse(task.expected))&&typeof got.analysis==='string'&&got.analysis.trim().length>0;}catch{correct=false;}
- }else if(task.kind==='sorting'||task.kind==='structured-extraction'){try{const got=JSON.parse(text),want=JSON.parse(task.expected);correct=task.kind==='sorting'?JSON.stringify(got)===JSON.stringify(want):got.product===want.product&&got.quantity===want.quantity&&Object.keys(got).length===2;}catch{correct=false;}}
- return {format:correct?'exact':'does-not-match',correct};
+
+const zeros = size => Array(size).fill(0);
+
+function ledger() {
+  const netCents = zeros(12), entries = zeros(12), reversals = zeros(12);
+  const data = table('entry,department,cents,reversal', id => {
+    const department = randomInt(12), cents = randomInt(-90000, 90001);
+    const reversal = randomInt(7) === 0 ? 1 : 0;
+    netCents[department] += reversal ? -cents : cents;
+    entries[department]++;
+    reversals[department] += reversal;
+    return [id, department, cents, reversal];
+  });
+  return {
+    ...data, kind: 'ledger-reconciliation', result: { netCents, entries, reversals },
+    instruction: 'Reconcile the ledger by department ID 0 through 11. For a reversal, negate the signed cents. Return arrays netCents, entries and reversals. Explain the reconciliation controls and show audit checks for unusual balances.',
+  };
+}
+
+function dependencies() {
+  const finish = [0];
+  let terminal = 0;
+  const data = table('job,duration,dependencyA,dependencyB,dependencyC', id => {
+    const duration = randomInt(1, 240);
+    const parents = Array.from({ length: 3 }, () => randomInt(id));
+    finish[id] = duration + Math.max(...parents.map(parent => finish[parent]));
+    if (finish[id] > finish[terminal]) terminal = id;
+    return [id, duration, ...parents];
+  });
+  return {
+    ...data, kind: 'dependency-critical-path',
+    result: { makespan: finish[terminal], terminal },
+    instruction: 'Compute earliest finishes for a DAG with unlimited workers. Dependency 0 means no predecessor. Every job starts after the latest of its predecessors finishes. Return makespan and the smallest terminal job ID attaining it. Explain the dependency chain, schedule checks and how duplicate predecessors are handled.',
+  };
+}
+
+function optimization() {
+  const capacity = 280, best = zeros(capacity + 1);
+  const data = table('item,cost,value,handlingCost,returnRisk', id => {
+    const cost = randomInt(3, 85), value = randomInt(50, 50000);
+    const handlingCost = randomInt(1, 20), returnRisk = randomInt(20, 10000);
+    const weight = cost + handlingCost, benefit = value - returnRisk;
+    for (let available = capacity; available >= weight; available--) {
+      best[available] = Math.max(best[available], best[available - weight] + benefit);
+    }
+    return [id, cost, value, handlingCost, returnRisk];
+  });
+  return {
+    ...data, kind: 'resource-optimization', result: { capacity, optimalValue: best[capacity] },
+    instruction: 'Solve exact 0/1 resource allocation under capacity 280. Each item consumes cost+handlingCost and contributes value-returnRisk. Return capacity and optimalValue. Explain the recurrence, an optimal feasible allocation, its totals, and checks against a greedy baseline.',
+  };
+}
+
+function incidents() {
+  const counts = zeros(12), slowFailures = zeros(12), latencySums = zeros(12);
+  const data = table('request,service,latencyMs,status,retries', id => {
+    const service = randomInt(12), latencyMs = randomInt(5, 20000);
+    const status = randomInt(5) === 0 ? 503 : 200, retries = randomInt(4);
+    counts[service]++;
+    latencySums[service] += latencyMs;
+    if (status === 503 && latencyMs >= 10000 && retries > 0) slowFailures[service]++;
+    return [id, service, latencyMs, status, retries];
+  });
+  return {
+    ...data, kind: 'incident-analysis', result: { counts, slowFailures, latencySums },
+    instruction: 'Analyze service telemetry by service ID 0 through 11. Return counts, latencySums, and slowFailures (503 responses with at least 10000ms latency and at least one retry). Identify the biggest problem, test a retry-amplification hypothesis and propose measurable remediation.',
+  };
+}
+
+function inventory() {
+  const stock = Array.from({ length: 10 }, () => randomInt(500, 1000));
+  const initial = [...stock], stockouts = zeros(10);
+  const data = table('event,sku,units,damaged', id => {
+    const sku = randomInt(10), units = randomInt(-250, 240), damaged = randomInt(12);
+    stock[sku] += units - damaged;
+    if (stock[sku] < 0) stockouts[sku]++;
+    return [id, sku, units, damaged];
+  });
+  return {
+    ...data, kind: 'inventory-forecast', result: { endingStock: stock, stockouts },
+    instruction: 'Audit inventory in event order. Initial stock (SKU 0 through 9) is ' + JSON.stringify(initial)
+      + '. Apply units-damaged without clamping. Return endingStock and stockouts arrays, where stockouts counts events leaving their SKU below zero. Explain the largest deficits and reconciliations.',
+  };
+}
+
+function reliability() {
+  const workers = zeros(10), breaches = zeros(10);
+  const data = table('interval,region,primary,backup,retry,workerCapacity', id => {
+    const region = randomInt(10), primary = randomInt(5000, 100000), backup = randomInt(200, 5000);
+    const retry = randomInt(50, 2000), workerCapacity = randomInt(80, 500);
+    const required = Math.ceil((primary + backup + retry) / workerCapacity);
+    workers[region] = Math.max(workers[region], required);
+    if (required > 350) breaches[region]++;
+    return [id, region, primary, backup, retry, workerCapacity];
+  });
+  return {
+    ...data, kind: 'reliability-design', result: { workers, breaches },
+    instruction: 'For regions 0 through 9, return workers (peak required workers across observations) and breaches (observations requiring more than 350 workers). Required workers is ceil((primary+backup+retry)/workerCapacity). Design a rollout with queue backpressure, regional failover and validation checks.',
+  };
+}
+
+const generators = [ledger, dependencies, optimization, incidents, inventory, reliability];
+
+export function randomTask({ category = randomInt(generators.length) } = {}) {
+  const { csv, rowCount, kind, instruction, result } = generators[category]();
+  const prompt = [
+    'Solve this engineering benchmark from synthetic public data. Process all rows, then check your result.',
+    instruction,
+    'Return one JSON object with exactly two keys: result and analysis. Put the exact answer in result.',
+    'Use analysis for a detailed, concrete explanation with representative worked checks. Do not copy the dataset or use tools.',
+    '',
+    csv,
+    '',
+    '/no_think',
+  ].join('\n');
+  return {
+    id: randomUUID(), kind, prompt, maxTokens: MAX_OUTPUT_TOKENS, expected: JSON.stringify(result),
+    assessmentMode: 'result-json', workloadVersion: 4, inputRows: rowCount,
+  };
+}
+
+function canonical(value) {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]));
+  }
+  return value;
+}
+
+export function assessOutput(task, reply) {
+  if (typeof reply !== 'string') return { format: 'unverified', correct: false };
+  const text = reply.trim();
+  let correct = text === task.expected;
+  if (task.assessmentMode === 'result-json') {
+    try {
+      const got = JSON.parse(text.replace(/^```(?:json)?\s*/, '').replace(/\s*```$/, ''));
+      correct = JSON.stringify(canonical(got.result)) === JSON.stringify(canonical(JSON.parse(task.expected)))
+        && typeof got.analysis === 'string' && got.analysis.trim().length > 0;
+    } catch { correct = false; }
+  } else if (task.kind === 'sorting' || task.kind === 'structured-extraction') {
+    try {
+      const got = JSON.parse(text);
+      const want = JSON.parse(task.expected);
+      correct = task.kind === 'sorting' ? JSON.stringify(got) === JSON.stringify(want)
+        : got.product === want.product && got.quantity === want.quantity && Object.keys(got).length === 2;
+    } catch { correct = false; }
+  }
+  return { format: correct ? 'exact' : 'does-not-match', correct };
 }

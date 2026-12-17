@@ -3,6 +3,7 @@ import {access,readFile,unlink} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {Store,quarantineInterrupted} from './store.mjs';
 import {randomTask,assessOutput} from './tasks.mjs';
+import {benchmarkCalibration, benchmarkFits} from './benchmark.mjs';
 import {classifyWalletFailure} from './protocol/errors.mjs';
 import {discover} from './discovery.mjs';
 import {WalletSdkAdapter} from './protocol/wallet-sdk.mjs';
@@ -129,11 +130,11 @@ export async function runAgent({root,config,wallet,dryRun=false,once=false,emit=
       continue;
      }
     }
-    const found=await discoverMiner({adapter,config:discoveryConfig,root,address:wallet.address,emit});
-    const candidate=(config.bootstrap?.enabled||continuous)?{...found,routingPhase}:found;
-    if(stopping)break;
     const task=config.tasks?.queueFile?await queuedTask(root,config.tasks.queueFile,store):createTask();
     if(!task){emit({event:'queue-complete'});break;}
+    const found=await discoverMiner({adapter,config:discoveryConfig,root,address:wallet.address,task,emit});
+    const candidate=(config.bootstrap?.enabled||continuous)?{...found,routingPhase}:found;
+    if(stopping)break;
     emit({event:'candidate-selected',miner:candidate.miner,endpoint:candidate.endpoint,model:candidate.model,escrowFlop:formatFlop(candidate.escrowRaw),task:task.kind,mode:dryRun?'dry-run':'live',...(candidate.selection?{selection:candidate.selection}:{})});
     if(dryRun){emit({event:'dry-run-complete',writes:0});if(once)break;}
     else{
@@ -156,7 +157,15 @@ export async function runAgent({root,config,wallet,dryRun=false,once=false,emit=
        if(candidate.paymentFloorRaw&&minimum<BigInt(candidate.paymentFloorRaw))minimum=BigInt(candidate.paymentFloorRaw);
        if((minimum*110n+99n)/100n!==BigInt(candidate.escrowRaw))throw Error('MINIMUM_CHANGED_RESELECT');
        const head=await lease.api.rpc.chain.getFinalizedHead(),header=await lease.api.rpc.chain.getHeader(head);
-       if(BigInt(header.number.toString())>=BigInt(candidate.offerExpiry))throw Error('OFFER_EXPIRED_RESELECT');
+       const block=BigInt(header.number.toString());
+       if(block>=BigInt(candidate.offerExpiry))throw Error('OFFER_EXPIRED_RESELECT');
+       if(candidate.workloadGnUpperBound!==undefined){
+        const at=await lease.api.at(head);
+        const calibration=await benchmarkCalibration(at,candidate.miner,block);
+        if(!benchmarkFits(calibration,BigInt(prepared.plan.maxDuration),BigInt(candidate.workloadGnUpperBound))){
+         throw Error('BENCHMARK_CAPACITY_TOO_LOW');
+        }
+       }
        return await prepared.execute();
       }finally{if(cancelActive===cancel)cancelActive=null;try{await prepared?.dispose();}finally{await lease.api.disconnect();}}
      }});

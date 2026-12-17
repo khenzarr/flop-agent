@@ -1,6 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {encodeAddress} from '@polkadot/util-crypto';
+import {computeChannel} from '@flop-labs/sdk';
+import {randomTask} from '../src/tasks.mjs';
 import {discover,markupMinimum,normalizeDirectory} from '../src/discovery.mjs';
 const hash='0x'+'44'.repeat(32),bytes=Uint8Array.from(Buffer.from(hash.slice(2),'hex'));
 const codec=value=>({toString:()=>String(value)});
@@ -29,7 +31,7 @@ function fixture(items,{limit=100}={}){
   verifyProof:value=>value,
  };
  const emit=[];
- return {records,counters,config,api,dependencies,run:()=>discover({adapter,config,root:'.',address:address(99),emit:e=>emit.push(e),dependencies}),emit};
+ return {records,counters,config,api,dependencies,at,run:task=>discover({adapter,config,task,root:'.',address:address(99),emit:e=>emit.push(e),dependencies}),emit};
 }
 test('selection compares miners instead of accepting first valid directory row or unsigned price hint',async()=>{
  const h=fixture([{minimum:15n*10n**18n,hint:'1'},{minimum:850n*10n**16n,hint:'999999999999999999999'},{minimum:899n*10n**16n}]);
@@ -118,4 +120,27 @@ test('shared pricing snapshot keeps official offer nonce checks pinned and fresh
  h.dependencies.listOffers=async query=>{const head=await query.api.rpc.chain.getFinalizedHead();await query.api.at(head);await query.api.rpc.chain.getHeader(head);return offers(query);};
  const row=await h.run();assert.equal(row.miner,h.records[0].miner);
  assert.equal(headReads,2);assert.equal(headerReads,2);
+});
+
+test('long workloads skip a cheaper offer that cannot close within its calibrated lifetime', async () => {
+ const model='qwen/qwen3-4b';
+ const h=fixture([{minimum:100n,model},{minimum:110n,model}]);
+ h.config.modelPreference=[model];
+ h.config.opening='offer';
+ const commitment=computeChannel.archHash({
+  dModel:2560n,dFfn:9728n,nHeads:32n,nLayer:36n,nKvHeads:8n,dHead:128n,
+  nVocab:151936n,nExperts:1n,nActiveExperts:1n,gatedMlp:true,tiedEmbeddings:true,
+ });
+ h.at.query.modelRegistry={modelArchHashes:async()=>({
+  isSome:true,unwrap:()=>({toHex:()=> '0x'+Buffer.from(commitment).toString('hex')}),
+ })};
+ h.at.consts.hwCalibration={calibrationLeaseBlocks:codec(1000)};
+ h.at.query.hwCalibration={benchmarkBurstCaps:async miner=>({
+  isSome:true,unwrap:()=>({acceptedAt:codec(80),capGflopsPerSec:codec(miner===h.records[0].miner?1000:100000)}),
+ })};
+ const found=await h.run(randomTask({category:0}));
+ assert.equal(found.miner,h.records[1].miner);
+ assert.equal(found.escrowRaw,'121');
+ assert.deepEqual(h.counters.proofs,[h.records[1].miner]);
+ assert.ok(h.emit.some(event=>event.reason==='BENCHMARK_CAPACITY_TOO_LOW'));
 });
