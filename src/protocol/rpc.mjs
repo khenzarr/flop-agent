@@ -42,6 +42,13 @@ export async function connectResilientReadApi(){
   return api;
  }catch(e){await provider.disconnect();throw e;}finally{clearTimeout(timer);}
 }
+/** Read the current best state. Finalized storage can lag a recently consumed offer. */
+export async function offerNonceUsedAtBest(api,miner,nonce){
+ const value=await api.query.computeChannel.usedOfferNonces(miner,BigInt(nonce));
+ if(typeof value?.isSome!=='boolean')throw fail('RPC_RESPONSE_INVALID');
+ return value.isSome;
+}
+
 /** A lost send response is reconciled by reading; the signed transaction is never sent twice. */
 export async function submitSignedHttp({api,tx,fromBlock,eraDeath,pause=sleep,now=Date.now,maxWaitMs=180000}){
  const expected=tx.hash.toHex();let next=BigInt(fromBlock),lastHead=-1n,lastError,started=now();

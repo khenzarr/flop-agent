@@ -145,9 +145,8 @@ export async function runAgent({root,config,wallet,dryRun=false,once=false,emit=
     const task=found.model===QWEN_32B&&task32b?task32b:benchmark;
     const candidate=(config.bootstrap?.enabled||continuous)?{...found,routingPhase}:found;
     if(stopping)break;
-    pendingBenchmark=undefined;
     emit({event:'candidate-selected',miner:candidate.miner,endpoint:candidate.endpoint,model:candidate.model,escrowFlop:formatFlop(candidate.escrowRaw),task:task.kind,mode:dryRun?'dry-run':'live',...(candidate.selection?{selection:candidate.selection}:{})});
-    if(dryRun){emit({event:'dry-run-complete',writes:0});if(once)break;}
+    if(dryRun){pendingBenchmark=undefined;emit({event:'dry-run-complete',writes:0});if(once)break;}
     else{
      const result=await executeRecorded({store,candidate,task,paymentAddress:wallet.address,session:async hooks=>{
       const lease=await adapter.connection();let prepared;
@@ -184,6 +183,7 @@ export async function runAgent({root,config,wallet,dryRun=false,once=false,emit=
       result.status='WAITING_FEES';await store.update(result.id,r=>{r.status='WAITING_FEES';});
      }
      emit({event:'job-finished',id:result.id,status:result.status,outputCorrect:result.assessment?.correct??null,finality:result.settlementVerification??'UNVERIFIED'});
+     if(result.status!=='RESELECT')pendingBenchmark=undefined;
      if(result.status==='WAITING_FEES'){
       emit({event:'waiting-for-opening-fee',requiredFlop:formatFlop(result.requiredRaw),spendableFlop:formatFlop(result.spendableRaw)});
       if(once||stopping)break;await wait(Math.max(config.retrySeconds,60)*1000);continue;

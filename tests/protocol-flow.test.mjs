@@ -52,7 +52,7 @@ function fixturePair(seed) {
 
 function protocolHarness({ prompt = 'A synthetic public task.', maxTokens = 700, offered = false, corruptReceipt = false, postFailure, malformedOpen = false, pendingAck = false, wireTurnDelayMs,
   visibilityFailures = 0, openFailureBody, openAttemptsChanged, wireDelayPhase, wireDelayMs,
-  holdCloseResponse = false, expiredDuringTurn = false, closeExpires = false, closeReadFailure = false, closeReportedTxHash = settleHash, usedOfferNonce=false,holdSettlementSnapshot=false,reuseConnection = false, rawSigning = false } = {}) {
+  holdCloseResponse = false, expiredDuringTurn = false, closeExpires = false, closeReadFailure = false, closeReportedTxHash = settleHash, usedOfferNonce=false,usedAtBest,holdSettlementSnapshot=false,reuseConnection = false, rawSigning = false } = {}) {
   const funding = fixturePair(71); const miner = fixturePair(72);
   const enclave = cc.SessionKey.fromSeed(new Uint8Array(32).fill(73));
   const identity = { requestedSlug: 'fixture/model', registryModel: 'Fixture', registryVersion: '1',
@@ -84,7 +84,9 @@ function protocolHarness({ prompt = 'A synthetic public task.', maxTokens = 700,
       } },
     },
   };
+  const bestNonceQuery = { usedOfferNonces: async () => ({isSome: usedAtBest ? usedAtBest(counts) : usedOfferNonce}) };
   const api = {
+    query: {computeChannel: bestNonceQuery},
     genesisHash: hash(TESTNET_GENESIS), consts: { system: { blockHashCount: codec(100) }, babe: { expectedBlockTime: codec(1000) } },
     at: async () => at,
     rpc: { chain: { getFinalizedHead: async () => hash(blockHash), getHeader: async () => ({ number: codec(expiredDuringTurn && counts.posts.includes('/session/turn') ? 1301 : (settledClaim ? (closeExpires ? 1301 : 101) : 100)) }),
@@ -128,7 +130,7 @@ function protocolHarness({ prompt = 'A synthetic public task.', maxTokens = 700,
     api.tx.computeChannel.forceOpen=()=>{throw Error('FORCE_FALLBACK_FORBIDDEN');};
   }
   if (rawSigning) {
-    api.query = { timestamp: { now: { key: () => '0x1234' } } };
+    api.query.timestamp = { now: { key: () => '0x1234' } };
     api.rpc.chain.getHeader.raw = async head => { assert.equal(head.toHex(), blockHash); return { number: '0x64' }; };
     api.rpc.state.getRuntimeVersion.raw = async head => {
       assert.equal(head.toHex(), blockHash); return { specVersion: 1014042, transactionVersion: 2, specName: 'flop-testnet' };
@@ -561,6 +563,31 @@ test('continuous settlement handoff keeps the one close request alive without bl
 
 test('a consumed offer is reselected before signing or broadcasting', {timeout:15000},async t=>{
  const h=protocolHarness({offered:true,usedOfferNonce:true});const p=await h.adapter.prepare(h.draft,h.hooks);t.after(()=>p.dispose());await assert.rejects(p.execute());assert.equal(h.counts.signatures,0);assert.equal(h.counts.broadcasts,0);
+});
+
+test('a nonce used on the best block alone is rejected before signing', {timeout:15000}, async t=>{
+ const h=protocolHarness({offered:true,usedAtBest:()=>true});
+ const p=await h.adapter.prepare(h.draft,h.hooks);t.after(()=>p.dispose());
+ await assert.rejects(p.execute(),error=>classifyWalletFailure(error).code==="OFFER_NONCE_USED_RESELECT");
+ assert.equal(h.counts.writes.some(event=>event.kind==='wallet-sign'||event.kind==='chain-submit'),false);
+ assert.equal(h.counts.broadcasts,0);
+});
+
+test('a nonce used while the wallet signs is rejected without a chain submission', {timeout:15000}, async t=>{
+ const h=protocolHarness({offered:true,usedAtBest:counts=>counts.writes.some(event=>event.kind==='wallet-sign')});
+ const p=await h.adapter.prepare(h.draft,h.hooks);t.after(()=>p.dispose());
+ await assert.rejects(p.execute(),error=>classifyWalletFailure(error).code==="OFFER_NONCE_USED_RESELECT");
+ assert.equal(h.counts.signatures,1);
+ assert.equal(h.counts.writes.some(event=>event.kind==='chain-submit'),false);
+ assert.equal(h.counts.broadcasts,0);
+});
+
+test('an unavailable best-state nonce check fails before any wallet or chain write', {timeout:15000}, async t=>{
+ const h=protocolHarness({offered:true,usedAtBest:()=>{throw Error('RPC_UNAVAILABLE');}});
+ const p=await h.adapter.prepare(h.draft,h.hooks);t.after(()=>p.dispose());
+ await assert.rejects(p.execute(),error=>classifyWalletFailure(error).code==="WALLET_OFFER_UNAVAILABLE_RESELECT");
+ assert.deepEqual(h.counts.writes,[]);
+ assert.equal(h.counts.broadcasts,0);
 });
 
 test('verified checkpoint hands off before the SDK calibrated block wait without closing early', {timeout:15000},async t=>{

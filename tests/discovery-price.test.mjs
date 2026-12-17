@@ -15,7 +15,9 @@ function fixture(items,{limit=100}={}){
  const config={modelPreference:['model/first','model/second'],excludedMiners:[],discoveryCandidatesPerRound:limit,channelDurationSeconds:10,officialOffers:'https://official.example'};
  const head={toHex:()=>hash},at={consts:{computeChannel:{unconsentedReservationTariff:codec(1),maxUnconsentedSessionBlocks:codec(1000)}}};
  at.query={computeChannel:{usedOfferNonces:async miner=>({isSome:byMiner.get(miner).used===true||(byMiner.get(miner).usedAfterProof===true&&counters.proofs.includes(miner))})}};
- const api={at:async()=>at,genesisHash:{toU8a:()=>bytes},rpc:{system:{accountNextIndex:async()=>codec(0)},chain:{getFinalizedHead:async()=>head,getHeader:async()=>({number:codec(100)})}},disconnect:async()=>{counters.disconnect++;}};
+ const api={at:async()=>at,query:{computeChannel:{usedOfferNonces:async miner=>({
+  isSome:byMiner.get(miner).usedAtBest===true||(await at.query.computeChannel.usedOfferNonces(miner)).isSome,
+ })}},genesisHash:{toU8a:()=>bytes},rpc:{system:{accountNextIndex:async()=>codec(0)},chain:{getFinalizedHead:async()=>head,getHeader:async()=>({number:codec(100)})}},disconnect:async()=>{counters.disconnect++;}};
  const adapter={connection:async()=>({api,view:{head,at,block:100n},sdk:{readMinerCapacity:async(_api,miner)=>{counters.capacities.push(miner);return {fits:byMiner.get(miner).fits!==false,rate:byMiner.get(miner).rate??1n};}}})};
  const dependencies={
   getDirectory:async()=>({data:records.map(item=>({model_slug:item.model,endpoint:item.endpoint,offer:{miner:item.miner,modelHash:hash,precision:2,minEscrow:item.hint??'1'}}))}),
@@ -91,8 +93,9 @@ test('live scans rotate through the full directory without exceeding the quote-r
 });
 
 
-test('a consumed cheapest offer falls through to the next verified quote in the same comparison',async()=>{
- const h=fixture([{minimum:100n,used:true},{minimum:200n},{minimum:300n}]);
+test('a nonce consumed ahead of finality skips the cheapest miner in the same comparison',async()=>{
+ const h=fixture([{minimum:100n,usedAtBest:true},{minimum:200n},{minimum:300n}]);
+ assert.equal((await h.at.query.computeChannel.usedOfferNonces(h.records[0].miner)).isSome,false);
  const selected=await h.run();assert.equal(selected.miner,h.records[1].miner);assert.deepEqual(h.counters.proofs,[h.records[1].miner]);assert.equal(h.counters.offers.length,3);assert.ok(h.emit.some(e=>e.reason==='OFFER_NONCE_USED'));
 });
 test('an offer consumed during endpoint proof also falls through without returning a stale funding candidate',async()=>{
@@ -115,11 +118,13 @@ test('an unusable fast batch continues through the remaining pool without an emp
 
 test('shared pricing snapshot keeps official offer nonce checks pinned and fresh proof checks independent',async()=>{
  const h=fixture([{minimum:100n},{minimum:200n},{minimum:300n}]);
- let headReads=0,headerReads=0;const getHead=h.api.rpc.chain.getFinalizedHead,getHeader=h.api.rpc.chain.getHeader,offers=h.dependencies.listOffers;
+ let headReads=0,headerReads=0,bestNonceReads=0;const getHead=h.api.rpc.chain.getFinalizedHead,getHeader=h.api.rpc.chain.getHeader,offers=h.dependencies.listOffers;
  h.api.rpc.chain.getFinalizedHead=async()=>{headReads++;return getHead();};h.api.rpc.chain.getHeader=async()=>{headerReads++;return getHeader();};
+ const readBest=h.api.query.computeChannel.usedOfferNonces;
+ h.api.query.computeChannel.usedOfferNonces=async(...args)=>{bestNonceReads++;return readBest(...args);};
  h.dependencies.listOffers=async query=>{const head=await query.api.rpc.chain.getFinalizedHead();await query.api.at(head);await query.api.rpc.chain.getHeader(head);return offers(query);};
  const row=await h.run();assert.equal(row.miner,h.records[0].miner);
- assert.equal(headReads,2);assert.equal(headerReads,2);
+ assert.equal(headReads,1);assert.equal(headerReads,2);assert.equal(bestNonceReads,2);
 });
 
 test('long workloads skip a cheaper offer that cannot close within its calibrated lifetime', async () => {

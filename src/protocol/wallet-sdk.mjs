@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createMinerFetch } from './wallet-network.mjs';
 import { TESTNET_GENESIS } from './constants.mjs';
-import {submitSignedHttp} from './rpc.mjs';
+import {offerNonceUsedAtBest,submitSignedHttp} from './rpc.mjs';
 import {classifyWalletFailure} from './errors.mjs';
 
 export const WALLET_SDK_VERSION = '0.17.2';
@@ -377,7 +377,12 @@ export class WalletSdkAdapter {
           if(BigInt(plan.escrowRaw)+latestFee>BigInt(draft.totalCostLimitRaw))throw fail('WALLET_TOTAL_COST_TOO_HIGH');
         }
         const view = await freshFinalized(api, sdk, this.now, abort.signal);
-        if(offered){const latest=await api.at(view.head);if((await latest.query.computeChannel.usedOfferNonces(miner,BigInt(draft.offerNonce))).isSome)throw fail('OFFER_NONCE_USED_RESELECT');}
+        const assertOfferUnusedAtBest = async () => {
+          if (!offered) return;
+          const used = await offerNonceUsedAtBest(api, miner, draft.offerNonce)
+            .catch(() => { throw fail('WALLET_OFFER_UNAVAILABLE_RESELECT'); });
+          if (used) throw fail('OFFER_NONCE_USED_RESELECT');
+        };
         if (view.specVersion !== plan.specVersion) throw fail('WALLET_RUNTIME_CHANGED');
         const best = BigInt((await waitRead(api.rpc.chain.getHeader())).number.toString());
         if (best - view.block >= 32n || BigInt(api.consts.system.blockHashCount.toString()) < 64n) throw fail('WALLET_FINALITY_STALE');
@@ -399,6 +404,8 @@ export class WalletSdkAdapter {
           assertActive(); return { id: result.id ?? 0, signature: result.signature };
         } };
         const era = api.registry.createType('ExtrinsicEra', { current: Number(view.block), period: 64 });
+        await assertOfferUnusedAtBest();
+        assertActive();
         await tx.signAsync(agentAddress, { signer: external, nonce, blockHash: view.head, era, tip: 0 });
         assertActive();
         // A human wallet prompt can outlive its mortal transaction. Never broadcast stale approval.
@@ -410,6 +417,9 @@ export class WalletSdkAdapter {
         if (afterSigning.specVersion !== plan.specVersion || afterBest >= eraDeath
           || numberString(afterNonce) !== nonce) throw fail('WALLET_APPROVAL_EXPIRED');
         if(offered&&(await afterSigning.at.query.computeChannel.usedOfferNonces(miner,BigInt(draft.offerNonce))).isSome)throw fail('OFFER_NONCE_USED_RESELECT');
+        // Check again after signing, before journaling or broadcasting the opening.
+        await assertOfferUnusedAtBest();
+        assertActive();
         chainSubmitted = true;
         await oneShot('chain-submit', { channelId: plan.channelId, txHash: tx.hash.toHex(), callHex: plan.callHex,
           accountNonce: nonce, eraBirth: view.block.toString(), eraPeriod: '64' });

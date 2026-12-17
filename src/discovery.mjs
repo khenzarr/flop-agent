@@ -4,6 +4,7 @@ import {resolve} from 'node:path';
 import {decodeAddress,encodeAddress} from '@polkadot/util-crypto';
 import {u8aToHex} from '@polkadot/util';
 import {Store} from './store.mjs';
+import {offerNonceUsedAtBest} from './protocol/rpc.mjs';
 import {benchmarkCalibration, benchmarkFits, benchmarkWorkBound, QWEN_32B, QWEN_32B_DIRECTORY_HINT} from './benchmark.mjs';
 import {computeChannel,listDirectSessionOffers} from '@flop-labs/sdk';
 import {createMinerFetch,normalizeMinerEndpoint} from './protocol/wallet-network.mjs';
@@ -218,8 +219,7 @@ export async function discover({adapter,config,root,address,task,task32b,history
   emit({event:'price-comparison',strategy,directoryCandidates:directory.length,pricedCandidates:priced,verifiedQuotes:verified,scope:batchSize<pool.length?'verified-price-batch':'configured-directory-round',elapsedMs:Date.now()-started});
   for(const quote of quotes){
    try{
-    const consentHead=await api.rpc.chain.getFinalizedHead(),consent=await api.at(consentHead);
-    if((await consent.query.computeChannel.usedOfferNonces(quote.miner,BigInt(quote.offerNonce))).isSome)throw Error('OFFER_NONCE_USED');
+    if(await offerNonceUsedAtBest(api,quote.miner,quote.offerNonce))throw Error('OFFER_NONCE_USED');
     const challenge=Uint8Array.from(randomBytes(32));
     const proof=await fetchProof(quote,challenge);
     if(!verifyProof(proof,{challenge,genesisHash:api.genesisHash.toU8a(),account:decodeAddress(quote.miner),enclaveKey:quote.signed.offer.enclaveKey},quote.identity))throw Error('ENDPOINT_PROOF_INVALID');
@@ -227,7 +227,7 @@ export async function discover({adapter,config,root,address,task,task32b,history
     const latestHead=await api.rpc.chain.getFinalizedHead();
     const latestBlock=BigInt((await api.rpc.chain.getHeader(latestHead)).number.toString());
     if(BigInt(quote.offerExpiry)<=latestBlock)throw Error('OFFER_EXPIRED');
-    const latest=await api.at(latestHead);if((await latest.query.computeChannel.usedOfferNonces(quote.miner,BigInt(quote.offerNonce))).isSome)throw Error('OFFER_NONCE_USED');
+    if(await offerNonceUsedAtBest(api,quote.miner,quote.offerNonce))throw Error('OFFER_NONCE_USED');
     const {identity,signed,...candidate}=quote;
     return {...candidate,backendModelName:proof?.model_identity?.backend_model_name,verifiedAt:new Date().toISOString(),endpointAuthorization:'signed-enclave-proof-bound-to-miner-signed-offer',opening:config.opening??'force',rewardEligibility:'UNVERIFIED',selection:{strategy,directoryCandidates:directory.length,pricedCandidates:priced,verifiedQuotes:verified,scope:batchSize<pool.length?'verified-price-batch':'configured-directory-round',elapsedMs:Date.now()-started}};
    }catch(error){emit({event:'candidate-unavailable',miner:quote.miner,model:quote.model,reason:safeReason(error)});}
