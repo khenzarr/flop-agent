@@ -1,18 +1,8 @@
 import { randomInt, randomUUID } from 'node:crypto';
 
-const TABLE_BYTES = 28 * 1024;
-const MAX_OUTPUT_TOKENS = 1000;
+import { scenarioGenerators, table } from './task-scenarios.mjs';
 
-function table(header, nextRow) {
-  const rows = [header];
-  let bytes = header.length;
-  while (bytes < TABLE_BYTES) {
-    const row = nextRow(rows.length).join(',');
-    rows.push(row);
-    bytes += row.length + 1;
-  }
-  return { csv: rows.join('\n'), rowCount: rows.length - 1 };
-}
+const MAX_OUTPUT_TOKENS = 1000;
 
 const zeros = size => Array(size).fill(0);
 
@@ -114,9 +104,28 @@ function reliability() {
   };
 }
 
-const generators = [ledger, dependencies, optimization, incidents, inventory, reliability];
+const generators = [ledger, dependencies, optimization, incidents, inventory, reliability, ...scenarioGenerators];
+export const TASK_POOL_SIZE = generators.length;
 
-export function randomTask({ category = randomInt(generators.length) } = {}) {
+let remainingCategories = [];
+let lastCategory;
+
+function nextCategory() {
+  if (remainingCategories.length === 0) {
+    remainingCategories = generators.map((_, index) => index);
+    // Avoid repeating the last draw at a cycle boundary.
+    const firstChoices = remainingCategories.filter(category => category !== lastCategory);
+    const first = firstChoices[randomInt(firstChoices.length)];
+    remainingCategories.splice(first, 1);
+    lastCategory = first;
+    return first;
+  }
+  const [category] = remainingCategories.splice(randomInt(remainingCategories.length), 1);
+  lastCategory = category;
+  return category;
+}
+
+export function randomTask({ category = nextCategory() } = {}) {
   const { csv, rowCount, kind, instruction, result } = generators[category]();
   const prompt = [
     'Solve this engineering benchmark from synthetic public data. Process all rows, then check your result.',

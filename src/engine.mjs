@@ -60,7 +60,7 @@ export async function runAgent({root,config,wallet,dryRun=false,once=false,emit=
  const fundingAbort=new AbortController();
  let fundingPauseUntil=0,pendingFundingRaw=null,pendingFundingId=null;
  let bootstrapCheck=!dryRun&&config.faucet?.enabled===true&&typeof fundingAdapter.account==='function';
- let maintenance;
+ let maintenance,pendingBenchmark;
  let stopping=false,abortRequested=false,cancelActive=null,watcher;const stop=()=>{stopping=true;if(!cancelActive)fundingAbort.abort();emit({event:'stopping-after-current-session'});};
  process.on('SIGINT',stop);process.on('SIGTERM',stop);
  const stopPath=resolve(root,'.local','stop'),stopNowPath=resolve(root,'.local','stop-now');
@@ -130,11 +130,14 @@ export async function runAgent({root,config,wallet,dryRun=false,once=false,emit=
       continue;
      }
     }
-    const task=config.tasks?.queueFile?await queuedTask(root,config.tasks.queueFile,store):createTask();
+    const task=config.tasks?.queueFile
+     ? await queuedTask(root,config.tasks.queueFile,store)
+     : (pendingBenchmark??=createTask());
     if(!task){emit({event:'queue-complete'});break;}
     const found=await discoverMiner({adapter,config:discoveryConfig,root,address:wallet.address,task,emit});
     const candidate=(config.bootstrap?.enabled||continuous)?{...found,routingPhase}:found;
     if(stopping)break;
+    pendingBenchmark=undefined;
     emit({event:'candidate-selected',miner:candidate.miner,endpoint:candidate.endpoint,model:candidate.model,escrowFlop:formatFlop(candidate.escrowRaw),task:task.kind,mode:dryRun?'dry-run':'live',...(candidate.selection?{selection:candidate.selection}:{})});
     if(dryRun){emit({event:'dry-run-complete',writes:0});if(once)break;}
     else{

@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {Store,quarantineInterrupted} from '../src/store.mjs';
 import {executeRecorded} from '../src/engine.mjs';
 import {markupMinimum,normalizeDirectory} from '../src/discovery.mjs';
-import {randomTask,assessOutput} from '../src/tasks.mjs';
+import {randomTask,assessOutput,TASK_POOL_SIZE} from '../src/tasks.mjs';
 const candidate={escrowRaw:'110',model:'fixture'},task={id:'task1',kind:'arithmetic',prompt:'Calculate 1+2',expected:'3'};
 async function fixture(t){const root=await mkdtemp(resolve(tmpdir(),'flopagent-test-'));t.after(()=>rm(root,{recursive:true,force:true}));return new Store(root);}
 test('110 percent uses integer ceiling without lossy amounts',()=>{assert.equal(markupMinimum('1'),2n);assert.equal(markupMinimum('3000000000000000000'),3300000000000000000n);});
@@ -29,7 +29,42 @@ test('single wallet runner lock excludes a second process instance',async t=>{co
 test('concurrent durable callbacks do not lose verified output or journal entries',async t=>{
  const store=await fixture(t);const r=await executeRecorded({store,candidate,task,session:async hooks=>{await Promise.all([hooks.beforeWrite('chain-submit'),hooks.saveVerified({ok:true},{sig:'fixture'},'3')]);return {reply:'3',settlementVerification:'FINALIZED_EXACT'};}});assert.equal(r.journal.length,1);assert.equal(r.privateReceipt.ok,true);assert.equal(r.output,'3');
 });
-test('generated tasks have distinct IDs and strict output scoring does not reward prompt echoes',()=>{const ids=new Set();for(let i=0;i<100;i++){const t=randomTask();assert.equal(ids.has(t.id),false);ids.add(t.id);assert.equal(assessOutput(t,JSON.stringify({result:JSON.parse(t.expected),analysis:"Worked verification"})).correct,true);assert.equal(assessOutput(t,t.prompt+'\\n'+t.expected).correct,false);}});
+test('all 106 kinds are drawn before a repeat, with a fresh dataset in the next round',()=>{
+ assert.equal(TASK_POOL_SIZE,106);
+ const round=()=>Array.from({length:TASK_POOL_SIZE},()=>randomTask());
+ const first=round(), second=round();
+ const firstByKind=new Map(first.map(task=>[task.kind,task]));
+ assert.equal(firstByKind.size,TASK_POOL_SIZE);
+ assert.deepEqual(new Set(second.map(task=>task.kind)),new Set(firstByKind.keys()));
+ assert.notEqual(first.at(-1).kind,second[0].kind);
+ for(const task of second){
+  assert.notEqual(task.prompt,firstByKind.get(task.kind).prompt);
+  assert.notEqual(task.id,firstByKind.get(task.kind).id);
+ }
+ for(const task of first){
+  assert.equal(task.workloadVersion,4);
+  assert.ok(Buffer.byteLength(task.prompt)>=28*1024);
+  assert.ok(Buffer.byteLength(task.prompt)+512+task.maxTokens<=32768);
+  assert.equal(task.maxTokens,1000);
+  assert.ok(task.prompt.endsWith('/no_think'));
+  assert.equal(assessOutput(task,JSON.stringify({result:JSON.parse(task.expected),analysis:'Worked verification'})).correct,true);
+  assert.equal(assessOutput(task,task.prompt+'\n'+task.expected).correct,false);
+ }
+});
+
+test('a weighted billing benchmark can be reconciled from the generated CSV',()=>{
+ const task=randomTask({category:6+7*10});
+ assert.equal(task.kind,'billing-audit-weighted-deviation');
+ const csv=task.prompt.split('\n\n')[1].split('\n');
+ assert.equal(csv.shift(),'record,office,contractCents,billedCents,weight,flag');
+ const weightedDelta=Array(8).fill(0), exposureTotal=Array(8).fill(0);
+ for(const line of csv){
+  const [,office,contract,billed,weight]=line.split(',').map(Number);
+  weightedDelta[office]+=(billed-contract)*weight;
+  exposureTotal[office]+=weight;
+ }
+ assert.deepEqual(JSON.parse(task.expected),{weightedDelta,exposureTotal});
+});
 
 import {runAgent} from '../src/engine.mjs';
 import {writeFile} from 'node:fs/promises';
