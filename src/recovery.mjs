@@ -77,6 +77,10 @@ export async function recoverPendingChannels({store,adapter,wallet,reserveRaw='0
   const calls=batch.map(({row,method})=>api.tx.computeChannel[method](row.privateIntent.channelId));
   const tx=api.tx.utility.batchAll(calls),nonce=(await api.rpc.system.accountNextIndex(wallet.address)).toString();
   const fee=BigInt((await tx.paymentInfo(wallet.address,{tip:0,nonce})).partialFee.toString()),account=await view.at.query.system.account(wallet.address);
+  if(batch.every(({method})=>method!=='finalize')){
+   const refundable=batch.reduce((total,{row})=>total+BigInt(row.privateIntent.escrow),0n);
+   if(fee>=refundable){emit({event:'channel-cleanup-waiting',reason:'REFUND_FEE_EXCEEDS_ESCROW',channels:batch.length});return;}
+  }
   const frozen=BigInt(account.data.frozen?.toString()??'0'),ed=BigInt(view.at.consts.balances.existentialDeposit.toString());
   if(BigInt(account.data.free.toString())-(frozen>ed?frozen:ed)<fee+BigInt(reserveRaw)){emit({event:'channel-cleanup-waiting',reason:'FEE_BALANCE_LOW',channels:batch.length});return;}
   const signing=await freshFinalized(api,sdk,()=>Date.now(),signal);

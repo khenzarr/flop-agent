@@ -316,6 +316,9 @@ export class WalletSdkAdapter {
           if (BigInt(value.escrow) < minimum) throw Object.assign(fail('WALLET_ESCROW_TOO_LOW'), { minimumEscrowRaw: minimum.toString() });
           const tx = api.tx.computeChannel[method](...args); const accountNonce = numberString(await waitRead(api.rpc.system.accountNextIndex(agentAddress)));
           const fee = BigInt((await waitRead(tx.paymentInfo(agentAddress, { tip: 0, nonce: accountNonce }))).partialFee.toString());
+          if(draft.totalCostLimitRaw!==undefined&&BigInt(value.escrow)+fee>BigInt(draft.totalCostLimitRaw)){
+            throw fail('WALLET_TOTAL_COST_TOO_HIGH');
+          }
           const info = await waitRead(view.at.query.system.account(agentAddress));
           const frozen = BigInt(info.data.frozen?.toString() ?? '0'); const reserve = BigInt(view.at.consts.balances.existentialDeposit.toString());
           const spendable = BigInt(info.data.free.toString()) - (frozen > reserve ? frozen : reserve);
@@ -369,6 +372,10 @@ export class WalletSdkAdapter {
         if (!offered && BigInt(plan.escrowRaw) < await minimumEscrow(api, sdk, capacityView, miner, BigInt(plan.maxDuration))) throw fail('WALLET_ESCROW_TOO_LOW');
         const nonce = numberString(await waitRead(api.rpc.system.accountNextIndex(agentAddress)));
         if (nonce !== plan.accountNonce) throw fail('WALLET_ACCOUNT_NONCE_CHANGED');
+        if(draft.totalCostLimitRaw!==undefined){
+          const latestFee=BigInt((await waitRead(tx.paymentInfo(agentAddress,{tip:0,nonce}))).partialFee.toString());
+          if(BigInt(plan.escrowRaw)+latestFee>BigInt(draft.totalCostLimitRaw))throw fail('WALLET_TOTAL_COST_TOO_HIGH');
+        }
         const view = await freshFinalized(api, sdk, this.now, abort.signal);
         if(offered){const latest=await api.at(view.head);if((await latest.query.computeChannel.usedOfferNonces(miner,BigInt(draft.offerNonce))).isSome)throw fail('OFFER_NONCE_USED_RESELECT');}
         if (view.specVersion !== plan.specVersion) throw fail('WALLET_RUNTIME_CHANGED');

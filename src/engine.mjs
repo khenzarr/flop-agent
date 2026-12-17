@@ -3,7 +3,7 @@ import {access,readFile,unlink} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {Store,quarantineInterrupted} from './store.mjs';
 import {randomTask,assessOutput} from './tasks.mjs';
-import {benchmarkCalibration, benchmarkFits} from './benchmark.mjs';
+import {benchmarkCalibration, benchmarkFits, QWEN_32B} from './benchmark.mjs';
 import {classifyWalletFailure} from './protocol/errors.mjs';
 import {discover} from './discovery.mjs';
 import {WalletSdkAdapter} from './protocol/wallet-sdk.mjs';
@@ -87,13 +87,17 @@ export async function runAgent({root,config,wallet,dryRun=false,once=false,emit=
      const balance=await fundingAdapter.account(wallet.address);bootstrapCheck=false;
      if(BigInt(balance.spendableRaw)===0n){pendingFundingRaw='1';emit({event:'initial-funding-required'});}
     }
-    let routingPhase='preferred',discoveryConfig=config;
+    let routingPhase='preferred',discoveryConfig=config,purchaseReserve=0n,purchaseHistory=[];
     if(continuous&&!dryRun){
      const balance=await fundingAdapter.account(wallet.address),records=await store.list();
-     const maximum=BigInt(balance.spendableRaw)-BigInt(continuous.reserveRaw);
+     purchaseHistory=records;
+     purchaseReserve=BigInt(continuous.reserveRaw);
+     const refundReserve=BigInt(continuous.purchaseReserveRaw??0);
+     if(refundReserve>purchaseReserve)purchaseReserve=refundReserve;
+     const maximum=BigInt(balance.spendableRaw)-purchaseReserve;
      if(maximum<=0n){emit({event:'purchase-awaiting-refill'});if(once)break;await wait(Math.min(continuous.checkSeconds,30)*1000);continue;}
      routingPhase='continuous';
-     discoveryConfig={...config,opening:'offer',directoryFile:continuous.directoryFile,modelPreference:config.bootstrap?.modelPreference??config.modelPreference,channelDurationSeconds:continuous.channelDurationSeconds??600,discoveryCandidatesPerRound:continuous.discoveryCandidatesPerRound??12,pricingConcurrency:continuous.pricingConcurrency??4,quoteBatchSize:continuous.quoteBatchSize??6,directoryRefreshUrl:continuous.directoryRefreshUrl,maximumEscrowRaw:maximum.toString(),paymentFloorRaw:config.bootstrap?.minimumEscrowRaw,excludedMiners:[...(config.excludedMiners??[]),...pendingMiners(records,wallet.address),...recentUnavailableMiners(records,wallet.address)]};
+     discoveryConfig={...config,opening:'offer',directoryFile:continuous.directoryFile,modelPreference:config.bootstrap?.modelPreference??config.modelPreference,channelDurationSeconds:continuous.channelDurationSeconds??600,discoveryCandidatesPerRound:continuous.discoveryCandidatesPerRound??12,pricingConcurrency:continuous.pricingConcurrency??4,quoteBatchSize:continuous.quoteBatchSize??6,directoryRefreshUrl:continuous.directoryRefreshUrl,maximumEscrowRaw:maximum.toString(),paymentFloorRaw:config.bootstrap?.minimumEscrowRaw,...(continuous.purchaseMaxCostRaw?{maximumTotalCostRaw:(maximum<BigInt(continuous.purchaseMaxCostRaw)?maximum:BigInt(continuous.purchaseMaxCostRaw)).toString()}:{}),excludedMiners:[...(config.excludedMiners??[]),...pendingMiners(records,wallet.address),...recentUnavailableMiners(records,wallet.address)]};
      pendingFundingRaw=null;pendingFundingId=null;
     }
     if(config.bootstrap?.enabled&&!continuous){
@@ -130,11 +134,15 @@ export async function runAgent({root,config,wallet,dryRun=false,once=false,emit=
       continue;
      }
     }
-    const task=config.tasks?.queueFile
+    const benchmark=config.tasks?.queueFile
      ? await queuedTask(root,config.tasks.queueFile,store)
      : (pendingBenchmark??=createTask());
-    if(!task){emit({event:'queue-complete'});break;}
-    const found=await discoverMiner({adapter,config:discoveryConfig,root,address:wallet.address,task,emit});
+    if(!benchmark){emit({event:'queue-complete'});break;}
+    const task32b=benchmark.workloadVersion===4&&Number.isInteger(benchmark.category)&&discoveryConfig.modelPreference.includes(QWEN_32B)
+     ? randomTask({category:benchmark.category,tableBytes:13*1024})
+     : undefined;
+    const found=await discoverMiner({adapter,config:discoveryConfig,root,address:wallet.address,task:benchmark,task32b,history:purchaseHistory,emit});
+    const task=found.model===QWEN_32B&&task32b?task32b:benchmark;
     const candidate=(config.bootstrap?.enabled||continuous)?{...found,routingPhase}:found;
     if(stopping)break;
     pendingBenchmark=undefined;
@@ -146,12 +154,12 @@ export async function runAgent({root,config,wallet,dryRun=false,once=false,emit=
       const cancel=async()=>{abortRequested=true;await prepared?.dispose();};cancelActive=cancel;
       try{
        const signPayload=createHeadlessSigner(lease.api,wallet);
-       prepared=await adapter.prepare({address:wallet.address,miner:candidate.miner,endpoint:candidate.endpoint,model:candidate.model,prompt:task.prompt,maxTokens:task.maxTokens,deferSettlement:!!continuous,maxFeeMultiplierRaw:continuous?0n:undefined,maxDurationSeconds:discoveryConfig.channelDurationSeconds,maxCostRaw:candidate.escrowRaw,maxFeeRaw:'0',opening:candidate.opening,indexerUrl:discoveryConfig.officialOffers,offerSignature:candidate.offerSignature,offerNonce:candidate.offerNonce}, {...hooks,signPayload});
+       prepared=await adapter.prepare({address:wallet.address,miner:candidate.miner,endpoint:candidate.endpoint,model:candidate.model,prompt:task.prompt,maxTokens:task.maxTokens,deferSettlement:!!continuous,maxFeeMultiplierRaw:continuous?0n:undefined,maxDurationSeconds:discoveryConfig.channelDurationSeconds,maxCostRaw:candidate.escrowRaw,totalCostLimitRaw:discoveryConfig.maximumTotalCostRaw,maxFeeRaw:'0',opening:candidate.opening,indexerUrl:discoveryConfig.officialOffers,offerSignature:candidate.offerSignature,offerNonce:candidate.offerNonce}, {...hooks,signPayload});
        if(abortRequested||stopping)throw Error('WALLET_EXECUTION_STOPPED');
        if(continuous){
         await store.update(hooks.id,r=>{r.openingFeeEstimateRaw=prepared.plan.feeEstimateRaw??'0';});
         const balance=await fundingAdapter.account(wallet.address);
-        const required=BigInt(candidate.escrowRaw)+BigInt(prepared.plan.feeEstimateRaw??'0')+BigInt(continuous.reserveRaw);
+        const required=BigInt(candidate.escrowRaw)+BigInt(prepared.plan.feeEstimateRaw??'0')+purchaseReserve;
         if(BigInt(balance.spendableRaw)<required)throw Object.assign(Error('WALLET_BALANCE_INSUFFICIENT'),{requiredRaw:required.toString(),spendableRaw:balance.spendableRaw});
        }
        for(const field of ['modelHash','measuredRoot','decodePolicyHash'])if(prepared.plan[field]?.toLowerCase()!==candidate[field]?.toLowerCase())throw Error('IDENTITY_CHANGED_RESELECT');

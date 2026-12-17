@@ -242,3 +242,11 @@ test('an exact finalized opening rejection releases routing without pretending i
  const store=await fixture(t),result=await executeRecorded({store,candidate,task,session:async h=>{await h.beforeWrite('chain-submit',{txHash:'0x'+'11'.repeat(32)});throw Object.assign(Error('open failed'),{code:'TRANSACTION_FINALIZED_FAILED'});}});
  assert.equal(result.status,'FAILED_ON_CHAIN');assert.equal(result.fundingOutcome,'FINALIZED_REJECTED');assert.notEqual(result.settlementVerification,'FINALIZED_EXACT');assert.equal(result.output,undefined);
 });
+test('32B variants preserve every benchmark kind while fitting the smaller context',()=>{
+ for(let category=0;category<TASK_POOL_SIZE;category++){
+  const compact=randomTask({category,tableBytes:13*1024});
+  assert.equal(compact.kind,randomTask({category}).kind);
+  assert.ok(Buffer.byteLength(compact.prompt)>=13*1024);
+  assert.ok(Buffer.byteLength(compact.prompt)+512+compact.maxTokens<=16384);
+ }
+});

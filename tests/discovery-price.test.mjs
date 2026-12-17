@@ -15,7 +15,7 @@ function fixture(items,{limit=100}={}){
  const config={modelPreference:['model/first','model/second'],excludedMiners:[],discoveryCandidatesPerRound:limit,channelDurationSeconds:10,officialOffers:'https://official.example'};
  const head={toHex:()=>hash},at={consts:{computeChannel:{unconsentedReservationTariff:codec(1),maxUnconsentedSessionBlocks:codec(1000)}}};
  at.query={computeChannel:{usedOfferNonces:async miner=>({isSome:byMiner.get(miner).used===true||(byMiner.get(miner).usedAfterProof===true&&counters.proofs.includes(miner))})}};
- const api={at:async()=>at,genesisHash:{toU8a:()=>bytes},rpc:{chain:{getFinalizedHead:async()=>head,getHeader:async()=>({number:codec(100)})}},disconnect:async()=>{counters.disconnect++;}};
+ const api={at:async()=>at,genesisHash:{toU8a:()=>bytes},rpc:{system:{accountNextIndex:async()=>codec(0)},chain:{getFinalizedHead:async()=>head,getHeader:async()=>({number:codec(100)})}},disconnect:async()=>{counters.disconnect++;}};
  const adapter={connection:async()=>({api,view:{head,at,block:100n},sdk:{readMinerCapacity:async(_api,miner)=>{counters.capacities.push(miner);return {fits:byMiner.get(miner).fits!==false,rate:byMiner.get(miner).rate??1n};}}})};
  const dependencies={
   getDirectory:async()=>({data:records.map(item=>({model_slug:item.model,endpoint:item.endpoint,offer:{miner:item.miner,modelHash:hash,precision:2,minEscrow:item.hint??'1'}}))}),
@@ -25,7 +25,7 @@ function fixture(items,{limit=100}={}){
    await new Promise(resolve=>setImmediate(resolve));counters.active--;
    const item=byMiner.get(query.miner);
    if(item.refused)throw Error('PUBLIC_FIXTURE_FAILURE');
-   return {offers:[{offer:{minEscrow:BigInt(item.minimum),maxDuration:10n,expiry:item.expiry??1000n,enclaveKey:bytes,nonce:1n},minerSignature:new Uint8Array(64).fill(1)}]};
+   return {offers:[{offer:{miner:item.miner,minEscrow:BigInt(item.minimum),maxDuration:10n,expiry:item.expiry??1000n,enclaveKey:bytes,nonce:1n},minerSignature:new Uint8Array(64).fill(1)}]};
   },
   fetchProof:async quote=>{counters.proofs.push(quote.miner);return byMiner.get(quote.miner).proof!==false;},
   verifyProof:value=>value,
@@ -143,4 +143,17 @@ test('long workloads skip a cheaper offer that cannot close within its calibrate
  assert.equal(found.escrowRaw,'121');
  assert.deepEqual(h.counters.proofs,[h.records[1].miner]);
  assert.ok(h.emit.some(event=>event.reason==='BENCHMARK_CAPACITY_TOO_LOW'));
+});
+test('total-cost routing rejects expensive fees and ranks viable quotes by combined cost',async()=>{
+ const h=fixture([{minimum:100n},{minimum:200n},{minimum:300n},{minimum:400n}]);
+ h.config.opening='offer';
+ h.config.maximumTotalCostRaw='750';
+ const fees=new Map(h.records.map((row,index)=>[row.miner,[700n,320n,70n,100n][index]]));
+ h.dependencies.estimateOpeningFee=async(_api,_payer,_nonce,signed)=>fees.get(signed.offer.miner);
+ const chosen=await h.run();
+ assert.equal(chosen.miner,h.records[2].miner);
+ assert.equal(chosen.escrowRaw,'330');
+ assert.equal(chosen.estimatedTotalCostRaw,'400');
+ assert.equal(chosen.selection.strategy,'highest-estimated-gn-per-total-cost');
+ assert.ok(h.emit.some(e=>e.reason==='OPENING_COST_TOO_HIGH'));
 });

@@ -8,6 +8,10 @@ export function continuousSettings(config){
  const c=config.continuous;if(!c?.enabled)return null;
  if(typeof c.directoryFile!=='string'||!c.directoryFile||!raw.test(c.reserveRaw??'')||!Number.isSafeInteger(c.checkSeconds)||c.checkSeconds<30)throw Error('CONTINUOUS_CONFIG_INVALID');
  for(const key of ['quoteBatchSize','pricingConcurrency'])if(c[key]!==undefined&&(!Number.isSafeInteger(c[key])||c[key]<1))throw Error('CONTINUOUS_CONFIG_INVALID');
+ for(const key of ['purchaseMaxCostRaw','purchaseReserveRaw']){
+  if(c[key]!==undefined&&!raw.test(c[key]))throw Error('CONTINUOUS_CONFIG_INVALID');
+ }
+ if(c.purchaseMaxCostRaw==='0')throw Error('CONTINUOUS_CONFIG_INVALID');
  if(c.directoryRefreshUrl!==undefined&&c.directoryRefreshUrl!=='https://flop.trackingport.com/api/miners')throw Error('CONTINUOUS_DIRECTORY_INVALID');
  return c;
 }

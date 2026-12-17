@@ -8,8 +8,17 @@ function qwenArch(dModel, dFfn, nHeads, nLayer, tiedEmbeddings) {
   };
 }
 
+export const QWEN_32B = 'qwen/qwen3-32b-fp8';
+export const QWEN_32B_CONTEXT = 16384;
+// Public catalog hint. Discovery still checks the registry, signed offer and endpoint proof.
+export const QWEN_32B_DIRECTORY_HINT = {
+  modelHash: '0x68ea6d37ba07a5725bd9ec63053ea7b3cca2a224282b816b66fd43e73696bd8e',
+  precision: 2,
+};
+
 // Published Qwen3 model configs. Check the registry commitment before using a profile.
 const profiles = new Map([
+  [QWEN_32B, qwenArch(5120n, 25600n, 64n, 64n, false)],
   ['qwen/qwen3-4b', qwenArch(2560n, 9728n, 32n, 36n, true)],
   ['qwen/qwen3-8b', qwenArch(4096n, 12288n, 32n, 36n, false)],
   ['qwen/qwen3-14b', qwenArch(5120n, 17408n, 40n, 40n, false)],
@@ -26,7 +35,8 @@ export async function benchmarkWorkBound(at, identity, task) {
   // Qwen's byte-level tokenizer uses at most one token per ASCII byte, plus
   // template tokens. Reserve 512 tokens for the chat framing.
   const promptBound = Buffer.byteLength(task.prompt) + 512;
-  if (promptBound + task.maxTokens > 32768) throw Error('BENCHMARK_CONTEXT_TOO_LARGE');
+  const context = identity.requestedSlug === QWEN_32B ? QWEN_32B_CONTEXT : 32768;
+  if (promptBound + task.maxTokens > context) throw Error('BENCHMARK_CONTEXT_TOO_LARGE');
   return computeChannel.measuredGn(arch, BigInt(promptBound), BigInt(task.maxTokens));
 }
 

@@ -3,10 +3,10 @@ import { randomInt } from 'node:crypto';
 const TABLE_BYTES = 28 * 1024;
 const GROUPS = 8;
 
-export function table(header, nextRow) {
+export function table(header, nextRow, targetBytes = TABLE_BYTES) {
   const rows = [header];
   let bytes = header.length;
-  while (bytes < TABLE_BYTES) {
+  while (bytes < targetBytes) {
     const row = nextRow(rows.length).join(',');
     rows.push(row);
     bytes += row.length + 1;
@@ -184,7 +184,7 @@ const analyses = [
   },
 ];
 
-function scenario(domain, analysis) {
+function scenario(domain, analysis, tableBytes) {
   const groups = perGroup(() => []);
   const data = table(['record', domain.group, domain.baseline, domain.observed, 'weight', 'flag'].join(','), id => {
     // Each group receives readings in every block of eight rows. All values are synthetic.
@@ -193,7 +193,7 @@ function scenario(domain, analysis) {
     const observed = baseline + delta, weight = randomInt(1, 1000), flag = randomInt(5) === 0 ? 1 : 0;
     groups[group].push({ id, observed, delta, weight, flag });
     return [id, group, baseline, observed, weight, flag];
-  });
+  }, tableBytes);
   return {
     ...data,
     kind: domain.name + '-' + analysis.name,
@@ -204,4 +204,4 @@ function scenario(domain, analysis) {
   };
 }
 
-export const scenarioGenerators = domains.flatMap(domain => analyses.map(analysis => () => scenario(domain, analysis)));
+export const scenarioGenerators = domains.flatMap(domain => analyses.map(analysis => tableBytes => scenario(domain, analysis, tableBytes)));

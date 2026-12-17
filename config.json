@@ -4,6 +4,7 @@
   "officialOffers": "https://mailbox.testnet.flop.network",
   "endpointDirectory": "https://flopmesh.com/api/session-offers?limit=100",
   "modelPreference": [
+    "qwen/qwen3-32b-fp8",
     "qwen/qwen3-8b",
     "qwen/qwen3-4b",
     "qwen/qwen3-14b"

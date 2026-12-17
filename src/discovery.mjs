@@ -4,8 +4,8 @@ import {resolve} from 'node:path';
 import {decodeAddress,encodeAddress} from '@polkadot/util-crypto';
 import {u8aToHex} from '@polkadot/util';
 import {Store} from './store.mjs';
-import {benchmarkCalibration, benchmarkFits, benchmarkWorkBound} from './benchmark.mjs';
-import {listDirectSessionOffers} from '@flop-labs/sdk';
+import {benchmarkCalibration, benchmarkFits, benchmarkWorkBound, QWEN_32B, QWEN_32B_DIRECTORY_HINT} from './benchmark.mjs';
+import {computeChannel,listDirectSessionOffers} from '@flop-labs/sdk';
 import {createMinerFetch,normalizeMinerEndpoint} from './protocol/wallet-network.mjs';
 const sdkEntry=import.meta.resolve('@flop-labs/sdk');
 const {createDirectSessionRuntime}=await import(new URL('./compute-channel/direct-session-chain.js',sdkEntry));
@@ -24,7 +24,7 @@ export function verifyEndpointEvidence(proof,expected,identity){
 }
 const accountKey=value=>Buffer.from(decodeAddress(value)).toString('hex');
 const compareRaw=(a,b)=>a<b?-1:a>b?1:0;
-const safeReason=error=>new Set(['MODEL_IDENTITY_MISMATCH','NO_VERIFIED_OFFER','ENDPOINT_PROOF_INVALID','CAPACITY_UNAVAILABLE','OFFER_EXPIRED','OFFER_NONCE_USED','BOOTSTRAP_PRICE_TOO_HIGH','WALLET_BUDGET_TOO_LOW','BENCHMARK_MODEL_ARCH_UNVERIFIED','BENCHMARK_CAPACITY_TOO_LOW','BENCHMARK_CONTEXT_TOO_LARGE']).has(error?.message)?error.message:'PROVIDER_UNAVAILABLE';
+const safeReason=error=>new Set(['MODEL_IDENTITY_MISMATCH','NO_VERIFIED_OFFER','ENDPOINT_PROOF_INVALID','CAPACITY_UNAVAILABLE','OFFER_EXPIRED','OFFER_NONCE_USED','BOOTSTRAP_PRICE_TOO_HIGH','WALLET_BUDGET_TOO_LOW','BENCHMARK_MODEL_ARCH_UNVERIFIED','BENCHMARK_CAPACITY_TOO_LOW','BENCHMARK_CONTEXT_TOO_LARGE','OPENING_COST_TOO_HIGH']).has(error?.message)?error.message:'PROVIDER_UNAVAILABLE';
 export function normalizeDirectory(body,config){
  if(!Array.isArray(body?.data))throw Error('DIRECTORY_INVALID');
  const excluded=new Set((config.excludedMiners??[]).map(value=>{try{return accountKey(value);}catch{return '';}}));
@@ -44,8 +44,9 @@ export function normalizeDirectory(body,config){
  if(config.directoryRefreshUrl)return candidates;
  return candidates.sort((a,b)=>config.modelPreference.indexOf(a.model)-config.modelPreference.indexOf(b.model)||a.key.localeCompare(b.key));
 }
-export function mergeRecentDirectory(seed,body){
+export function mergeRecentDirectory(seed,body,config={}){
  const identities=new Map(seed.data.map(r=>[r.model_slug,r.offer]));
+ if(config.modelPreference?.includes(QWEN_32B)&&!identities.has(QWEN_32B))identities.set(QWEN_32B,QWEN_32B_DIRECTORY_HINT);
  const recent=(body.miners??[]).filter(r=>typeof r.address==='string'&&typeof r.endpoint==='string'&&Number(r.settled1h)>0&&Number(r.successRate24h)>=0.8).sort((a,b)=>Number(b.settled1h)-Number(a.settled1h));
  const rows=[];for(const row of recent)for(const model of row.models??[]){const known=identities.get(model);if(known)rows.push({model_slug:model,endpoint:row.endpoint,offer:{...known,miner:row.address}});}
  return {data:[...rows,...seed.data]};
@@ -71,7 +72,7 @@ async function getDirectory(config,root){
     cached.checkedAt=Date.now();
     cached.pending=(async()=>{try{const response=await fetch(config.directoryRefreshUrl,{redirect:'error',signal:AbortSignal.timeout(20000)});if(!response.ok){await response.body?.cancel();return;}const text=await response.text();if(Buffer.byteLength(text)<=2*1024*1024){const body=JSON.parse(text);if(Array.isArray(body.miners))cached.body=body;}}catch{}finally{cached.pending=null;}})();
    }
-   if(cached.body)try{return mergeRecentDirectory(seed,cached.body);}catch{cached.body=null;}
+   if(cached.body)try{return mergeRecentDirectory(seed,cached.body,config);}catch{cached.body=null;}
   }
   return seed;
  }
@@ -85,6 +86,13 @@ async function mapConcurrent(values,limit,work){
  return output;
 }
 export function compareVerifiedQuotes(a,b,modelPreference=[]){
+ if(a.estimatedTotalCostRaw&&b.estimatedTotalCostRaw){
+  const aCost=BigInt(a.estimatedTotalCostRaw),bCost=BigInt(b.estimatedTotalCostRaw);
+  const aWork=BigInt(a.workloadGnUpperBound??1),bWork=BigInt(b.workloadGnUpperBound??1);
+  const aRate=BigInt(a.deliveryRatePpm??1000000),bRate=BigInt(b.deliveryRatePpm??1000000);
+  const order=compareRaw(bWork*bRate*aCost,aWork*aRate*bCost)||compareRaw(aCost,bCost);
+  if(order)return order;
+ }
  return compareRaw(BigInt(a.escrowRaw),BigInt(b.escrowRaw))
   ||compareRaw(BigInt(b.workloadGnUpperBound??0),BigInt(a.workloadGnUpperBound??0))
   ||modelPreference.indexOf(a.model)-modelPreference.indexOf(b.model)||a.key.localeCompare(b.key);
@@ -93,21 +101,60 @@ export function compareVerifiedQuotes(a,b,modelPreference=[]){
  * Directory amounts are never used as prices: only the SDK-verified official terms and chain floor count.
  * Dependencies permit deterministic provider fixtures; production always uses the official SDK defaults.
  */
-export async function discover({adapter,config,root,address,task,emit=()=>{},dependencies={}}){
+// Reward quote efficiency by the recent fraction of paid attempts that settled.
+function recentDeliveryRates(records, now=Date.now()){
+ const cutoff=now-6*3600000, byMiner=new Map();
+ for(const row of records){
+  if(row.task?.workloadVersion!==4||!row.candidate?.miner||Date.parse(row.createdAt)<cutoff)continue;
+  if(!row.journal?.some(event=>event.kind==='chain-submit'))continue;
+  const settled=row.settlementVerification==='FINALIZED_EXACT'&&row.observation?.kind==='SETTLED';
+  const failed=['FAILED_ON_CHAIN','REFUNDED'].includes(row.status)
+    ||(row.status==='UNKNOWN'&&row.errorCode==='WALLET_MINER_HTTP_REFUSED');
+  if(!settled&&!failed)continue;
+  const key=row.candidate.miner+'|'+row.candidate.model;
+  const stat=byMiner.get(key)??{completed:3,attempts:4};
+  stat.attempts++;
+  if(settled)stat.completed++;
+  byMiner.set(key,stat);
+ }
+ return byMiner;
+}
+
+async function estimateOpeningFee(api,address,nonce,signed,identity,escrow){
+ const [method,args]=computeChannel.offerOpenCall({
+  offer:signed.offer,minerSignature:signed.minerSignature,
+  measuredRoot:identity.measuredRoot,decodePolicyHash:identity.decodePolicyHash,
+  // Fixed-width placeholders preserve call size. paymentInfo never broadcasts.
+  agentKey:new Uint8Array(32),agentSignature:new Uint8Array(64),escrow,
+ });
+ const fee=await api.tx.computeChannel[method](...args).paymentInfo(address,{tip:0,nonce});
+ return BigInt(fee.partialFee.toString());
+}
+
+export async function discover({adapter,config,root,address,task,task32b,history=[],emit=()=>{},dependencies={}}){
  const readDirectory=dependencies.getDirectory??getDirectory;
  const createRuntime=dependencies.createRuntime??createDirectSessionRuntime;
  const readOffers=dependencies.listOffers??listDirectSessionOffers;
  const fetchProof=dependencies.fetchProof??((row,challenge)=>admission.fetchSessionInfoProof(row.endpoint,challenge,createMinerFetch(row.endpoint,{allowProof:true}),2));
  const verifyProof=dependencies.verifyProof??verifyEndpointEvidence;
+ const estimateFee=dependencies.estimateOpeningFee??estimateOpeningFee;
  const directory=normalizeDirectory(await readDirectory(config,root),config).filter(row=>accountKey(row.miner)!==accountKey(address));
  if(!directory.length)throw Error('NO_ENDPOINT_CANDIDATES');
  const pool=selectScanPool(directory,config,root);
- emit({event:'price-scan-started',strategy:'lowest-verified-escrow',directoryCandidates:directory.length,pricedCandidates:pool.length,concurrency:config.pricingConcurrency??4});
- const batchSize=config.quoteBatchSize??pool.length;if(!Number.isSafeInteger(batchSize)||batchSize<1)throw Error('DISCOVERY_BATCH_INVALID');
+ const optimizeCost=config.opening==='offer'&&config.maximumTotalCostRaw!==undefined;
+ if(optimizeCost&&task32b&&!pool.some(row=>row.model===QWEN_32B)){
+  const preferred=directory.find(row=>row.model===QWEN_32B);
+  if(preferred)pool[pool.length-1]=preferred;
+ }
+ const delivery=optimizeCost?recentDeliveryRates(history):new Map();
+ const strategy=optimizeCost?'highest-estimated-gn-per-total-cost':'lowest-verified-escrow';
+ emit({event:'price-scan-started',strategy,directoryCandidates:directory.length,pricedCandidates:pool.length,concurrency:config.pricingConcurrency??4});
+ const batchSize=optimizeCost?pool.length:(config.quoteBatchSize??pool.length);if(!Number.isSafeInteger(batchSize)||batchSize<1)throw Error('DISCOVERY_BATCH_INVALID');
  const {api,sdk,view}=await adapter.connection();
  const started=Date.now();let priced=0,verified=0;
  const identities=new Map(),terms=new Map(),capacities=new Map(),workBounds=new Map(),calibrations=new Map();
  const longBenchmark=task?.workloadVersion===4;
+ let feeNonce;
  const memo=(map,key,action)=>{if(!map.has(key))map.set(key,Promise.resolve().then(action));return map.get(key);};
  try{
   const head=view?.head??await api.rpc.chain.getFinalizedHead();
@@ -136,7 +183,7 @@ export async function discover({adapter,config,root,address,task,emit=()=>{},dep
     const listing=await memo(terms,row.miner+'|'+identityKey,()=>readOffers({api:offerApi,indexerUrl:config.officialOffers,miner:row.miner,modelHash:identity.modelHash,precision:identity.precision,maxFlop:(1n<<128n)-1n}));
     let pricedOffers=listing.offers.filter(s=>!s.offer.forward&&s.offer.maxDuration>=duration&&s.offer.expiry>block&&s.offer.minEscrow>0n);
     if(!pricedOffers.length)throw Error('NO_VERIFIED_OFFER');
-    const workBound=longBenchmark ? await memo(workBounds,identityKey,()=>benchmarkWorkBound(at,identity,task)) : undefined;
+    const workBound=longBenchmark ? await memo(workBounds,identityKey,()=>benchmarkWorkBound(at,identity,row.model===QWEN_32B&&task32b?task32b:task)) : undefined;
     if(workBound!==undefined){
       const calibration=await memo(calibrations,row.miner,()=>benchmarkCalibration(at,row.miner,block));
       pricedOffers=pricedOffers.filter(({offer})=>benchmarkFits(calibration,config.opening==='offer'?offer.maxDuration:duration,workBound));
@@ -154,11 +201,21 @@ export async function discover({adapter,config,root,address,task,emit=()=>{},dep
     if(config.paymentFloorRaw&&minimum<BigInt(config.paymentFloorRaw))minimum=BigInt(config.paymentFloorRaw);
     const escrow=markupMinimum(minimum);
     if(config.maximumEscrowRaw&&escrow>BigInt(config.maximumEscrowRaw))throw Error('WALLET_BUDGET_TOO_LOW');
-    return {...row,identity,signed,...(workBound===undefined?{}:{workloadGnUpperBound:workBound.toString()}),...(config.paymentFloorRaw?{paymentFloorRaw:config.paymentFloorRaw}:{}),measuredRoot:u8aToHex(identity.measuredRoot),decodePolicyHash:u8aToHex(identity.decodePolicyHash),minimumRaw:minimum.toString(),offerMinimumRaw:signed.offer.minEscrow.toString(),forceMinimumRaw:forceMinimum.toString(),escrowRaw:escrow.toString(),offerNonce:signed.offer.nonce.toString(),registryModel:identity.registryModel,registryVersion:identity.registryVersion,offerExpiry:signed.offer.expiry.toString(),offerSignature:u8aToHex(signed.minerSignature),enclaveKey:u8aToHex(signed.offer.enclaveKey)};
+    let cost;
+    if(optimizeCost){
+      const nonce=await (feeNonce??=api.rpc.system.accountNextIndex(address));
+      const fee=await estimateFee(api,address,nonce.toString(),signed,identity,escrow);
+      const total=escrow+fee;
+      if(total>BigInt(config.maximumTotalCostRaw))throw Error('OPENING_COST_TOO_HIGH');
+      const stats=delivery.get(row.miner+'|'+row.model);
+      const deliveryRatePpm=stats?Math.floor(1000000*stats.completed/stats.attempts):750000;
+      cost={estimatedOpeningFeeRaw:fee.toString(),estimatedTotalCostRaw:total.toString(),deliveryRatePpm};
+    }
+    return {...row,identity,signed,...cost,...(workBound===undefined?{}:{workloadGnUpperBound:workBound.toString()}),...(config.paymentFloorRaw?{paymentFloorRaw:config.paymentFloorRaw}:{}),measuredRoot:u8aToHex(identity.measuredRoot),decodePolicyHash:u8aToHex(identity.decodePolicyHash),minimumRaw:minimum.toString(),offerMinimumRaw:signed.offer.minEscrow.toString(),forceMinimumRaw:forceMinimum.toString(),escrowRaw:escrow.toString(),offerNonce:signed.offer.nonce.toString(),registryModel:identity.registryModel,registryVersion:identity.registryVersion,offerExpiry:signed.offer.expiry.toString(),offerSignature:u8aToHex(signed.minerSignature),enclaveKey:u8aToHex(signed.offer.enclaveKey)};
    }catch(error){emit({event:'candidate-unavailable',miner:row.miner,model:row.model,reason:safeReason(error)});return null;}
   })).filter(Boolean).sort((a,b)=>compareVerifiedQuotes(a,b,config.modelPreference));
   verified+=quotes.length;
-  emit({event:'price-comparison',strategy:'lowest-verified-escrow',directoryCandidates:directory.length,pricedCandidates:priced,verifiedQuotes:verified,scope:batchSize<pool.length?'verified-price-batch':'configured-directory-round',elapsedMs:Date.now()-started});
+  emit({event:'price-comparison',strategy,directoryCandidates:directory.length,pricedCandidates:priced,verifiedQuotes:verified,scope:batchSize<pool.length?'verified-price-batch':'configured-directory-round',elapsedMs:Date.now()-started});
   for(const quote of quotes){
    try{
     const consentHead=await api.rpc.chain.getFinalizedHead(),consent=await api.at(consentHead);
@@ -172,7 +229,7 @@ export async function discover({adapter,config,root,address,task,emit=()=>{},dep
     if(BigInt(quote.offerExpiry)<=latestBlock)throw Error('OFFER_EXPIRED');
     const latest=await api.at(latestHead);if((await latest.query.computeChannel.usedOfferNonces(quote.miner,BigInt(quote.offerNonce))).isSome)throw Error('OFFER_NONCE_USED');
     const {identity,signed,...candidate}=quote;
-    return {...candidate,backendModelName:proof?.model_identity?.backend_model_name,verifiedAt:new Date().toISOString(),endpointAuthorization:'signed-enclave-proof-bound-to-miner-signed-offer',opening:config.opening??'force',rewardEligibility:'UNVERIFIED',selection:{strategy:'lowest-verified-escrow',directoryCandidates:directory.length,pricedCandidates:priced,verifiedQuotes:verified,scope:batchSize<pool.length?'verified-price-batch':'configured-directory-round',elapsedMs:Date.now()-started}};
+    return {...candidate,backendModelName:proof?.model_identity?.backend_model_name,verifiedAt:new Date().toISOString(),endpointAuthorization:'signed-enclave-proof-bound-to-miner-signed-offer',opening:config.opening??'force',rewardEligibility:'UNVERIFIED',selection:{strategy,directoryCandidates:directory.length,pricedCandidates:priced,verifiedQuotes:verified,scope:batchSize<pool.length?'verified-price-batch':'configured-directory-round',elapsedMs:Date.now()-started}};
    }catch(error){emit({event:'candidate-unavailable',miner:quote.miner,model:quote.model,reason:safeReason(error)});}
   }
   }

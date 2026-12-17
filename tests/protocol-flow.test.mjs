@@ -582,3 +582,9 @@ test('every generated benchmark completes the signed transport flow within the t
     } finally { await prepared.dispose(); }
   }
 });
+test('a signed offer over its total cost ceiling is refused before wallet signing', async()=>{
+ const h=protocolHarness({offered:true});
+ await assert.rejects(h.adapter.prepare({...h.draft,totalCostLimitRaw:h.draft.maxCostRaw},h.hooks), /WALLET_TOTAL_COST_TOO_HIGH/);
+ assert.equal(h.counts.signatures,0);
+ assert.equal(h.counts.broadcasts,0);
+});
