@@ -4,7 +4,7 @@ import {resolve} from 'node:path';
 import {decodeAddress,encodeAddress} from '@polkadot/util-crypto';
 import {u8aToHex} from '@polkadot/util';
 import {Store} from './store.mjs';
-import {offerNonceUsedAtBest} from './protocol/rpc.mjs';
+import {assertMinerCapacity,offerNonceUsedAtBest} from './protocol/rpc.mjs';
 import {benchmarkCalibration, benchmarkFits, benchmarkWorkBound, QWEN_32B, QWEN_32B_DIRECTORY_HINT} from './benchmark.mjs';
 import {computeChannel,listDirectSessionOffers} from '@flop-labs/sdk';
 import {createMinerFetch,normalizeMinerEndpoint} from './protocol/wallet-network.mjs';
@@ -25,7 +25,7 @@ export function verifyEndpointEvidence(proof,expected,identity){
 }
 const accountKey=value=>Buffer.from(decodeAddress(value)).toString('hex');
 const compareRaw=(a,b)=>a<b?-1:a>b?1:0;
-const safeReason=error=>new Set(['MODEL_IDENTITY_MISMATCH','NO_VERIFIED_OFFER','ENDPOINT_PROOF_INVALID','CAPACITY_UNAVAILABLE','OFFER_EXPIRED','OFFER_NONCE_USED','BOOTSTRAP_PRICE_TOO_HIGH','WALLET_BUDGET_TOO_LOW','BENCHMARK_MODEL_ARCH_UNVERIFIED','BENCHMARK_CAPACITY_TOO_LOW','BENCHMARK_CONTEXT_TOO_LARGE','OPENING_COST_TOO_HIGH']).has(error?.message)?error.message:'PROVIDER_UNAVAILABLE';
+const safeReason=error=>new Set(['MODEL_IDENTITY_MISMATCH','NO_VERIFIED_OFFER','ENDPOINT_PROOF_INVALID','CAPACITY_UNAVAILABLE','MINER_CAPACITY_FULL_RESELECT','MINER_CAPACITY_UNAVAILABLE_RESELECT','OFFER_EXPIRED','OFFER_NONCE_USED','BOOTSTRAP_PRICE_TOO_HIGH','WALLET_BUDGET_TOO_LOW','BENCHMARK_MODEL_ARCH_UNVERIFIED','BENCHMARK_CAPACITY_TOO_LOW','BENCHMARK_CONTEXT_TOO_LARGE','OPENING_COST_TOO_HIGH']).has(error?.message)?error.message:'PROVIDER_UNAVAILABLE';
 export function normalizeDirectory(body,config){
  if(!Array.isArray(body?.data))throw Error('DIRECTORY_INVALID');
  const excluded=new Set((config.excludedMiners??[]).map(value=>{try{return accountKey(value);}catch{return '';}}));
@@ -227,6 +227,7 @@ export async function discover({adapter,config,root,address,task,task32b,history
     const latestHead=await api.rpc.chain.getFinalizedHead();
     const latestBlock=BigInt((await api.rpc.chain.getHeader(latestHead)).number.toString());
     if(BigInt(quote.offerExpiry)<=latestBlock)throw Error('OFFER_EXPIRED');
+    await assertMinerCapacity(api,sdk,quote.miner,await api.rpc.chain.getBlockHash());
     if(await offerNonceUsedAtBest(api,quote.miner,quote.offerNonce))throw Error('OFFER_NONCE_USED');
     const {identity,signed,...candidate}=quote;
     return {...candidate,backendModelName:proof?.model_identity?.backend_model_name,verifiedAt:new Date().toISOString(),endpointAuthorization:'signed-enclave-proof-bound-to-miner-signed-offer',opening:config.opening??'force',rewardEligibility:'UNVERIFIED',selection:{strategy,directoryCandidates:directory.length,pricedCandidates:priced,verifiedQuotes:verified,scope:batchSize<pool.length?'verified-price-batch':'configured-directory-round',elapsedMs:Date.now()-started}};

@@ -49,6 +49,20 @@ export async function offerNonceUsedAtBest(api,miner,nonce){
  return value.isSome;
 }
 
+/** Use the SDK's reservation accounting at an explicit best block, never its finalized default. */
+export async function assertMinerCapacity(api,sdk,miner,bestHash){
+ let capacity;
+ try{
+  if(!bestHash)throw fail('RPC_RESPONSE_INVALID');
+  capacity=await sdk.readMinerCapacity(api,miner,bestHash);
+ }catch{
+  throw fail('MINER_CAPACITY_UNAVAILABLE_RESELECT');
+ }
+ if(capacity?.fits===true&&typeof capacity.rate==='bigint'&&capacity.rate>0n)return;
+ if(['fully_reserved','too_many_reservations'].includes(capacity?.reason))throw fail('MINER_CAPACITY_FULL_RESELECT');
+ throw fail('MINER_CAPACITY_UNAVAILABLE_RESELECT');
+}
+
 /** A lost send response is reconciled by reading; the signed transaction is never sent twice. */
 export async function submitSignedHttp({api,tx,fromBlock,eraDeath,pause=sleep,now=Date.now,maxWaitMs=180000}){
  const expected=tx.hash.toHex();let next=BigInt(fromBlock),lastHead=-1n,lastError,started=now();

@@ -13,12 +13,17 @@ function fixture(items,{limit=100}={}){
  const records=items.map((item,i)=>({...item,miner:item.miner??address(i+10),model:item.model??'model/first',endpoint:item.endpoint??'https://miner'+i+'.example'}));
  const byMiner=new Map(records.map(item=>[item.miner,item]));
  const config={modelPreference:['model/first','model/second'],excludedMiners:[],discoveryCandidatesPerRound:limit,channelDurationSeconds:10,officialOffers:'https://official.example'};
- const head={toHex:()=>hash},at={consts:{computeChannel:{unconsentedReservationTariff:codec(1),maxUnconsentedSessionBlocks:codec(1000)}}};
+ const head={toHex:()=>hash},best={toHex:()=> '0x'+'55'.repeat(32)},at={consts:{computeChannel:{unconsentedReservationTariff:codec(1),maxUnconsentedSessionBlocks:codec(1000)}}};
  at.query={computeChannel:{usedOfferNonces:async miner=>({isSome:byMiner.get(miner).used===true||(byMiner.get(miner).usedAfterProof===true&&counters.proofs.includes(miner))})}};
  const api={at:async()=>at,query:{computeChannel:{usedOfferNonces:async miner=>({
   isSome:byMiner.get(miner).usedAtBest===true||(await at.query.computeChannel.usedOfferNonces(miner)).isSome,
- })}},genesisHash:{toU8a:()=>bytes},rpc:{system:{accountNextIndex:async()=>codec(0)},chain:{getFinalizedHead:async()=>head,getHeader:async()=>({number:codec(100)})}},disconnect:async()=>{counters.disconnect++;}};
- const adapter={connection:async()=>({api,view:{head,at,block:100n},sdk:{readMinerCapacity:async(_api,miner)=>{counters.capacities.push(miner);return {fits:byMiner.get(miner).fits!==false,rate:byMiner.get(miner).rate??1n};}}})};
+ })}},genesisHash:{toU8a:()=>bytes},rpc:{system:{accountNextIndex:async()=>codec(0)},chain:{getFinalizedHead:async()=>head,getBlockHash:async()=>best,getHeader:async()=>({number:codec(100)})}},disconnect:async()=>{counters.disconnect++;}};
+ const adapter={connection:async()=>({api,view:{head,at,block:100n},sdk:{readMinerCapacity:async(_api,miner,blockHash)=>{
+  counters.capacities.push(miner);
+  const item=byMiner.get(miner);
+  if(blockHash===best&&item.fullAtBest)return {fits:false,rate:1n,reason:'fully_reserved'};
+  return {fits:item.fits!==false,rate:item.rate??1n};
+ }}})};
  const dependencies={
   getDirectory:async()=>({data:records.map(item=>({model_slug:item.model,endpoint:item.endpoint,offer:{miner:item.miner,modelHash:hash,precision:2,minEscrow:item.hint??'1'}}))}),
   createRuntime:async opts=>({maxDuration:10n,resolveIdentity:async()=>{counters.identity++;return identities.get(opts.model);}}),
@@ -97,6 +102,16 @@ test('a nonce consumed ahead of finality skips the cheapest miner in the same co
  const h=fixture([{minimum:100n,usedAtBest:true},{minimum:200n},{minimum:300n}]);
  assert.equal((await h.at.query.computeChannel.usedOfferNonces(h.records[0].miner)).isSome,false);
  const selected=await h.run();assert.equal(selected.miner,h.records[1].miner);assert.deepEqual(h.counters.proofs,[h.records[1].miner]);assert.equal(h.counters.offers.length,3);assert.ok(h.emit.some(e=>e.reason==='OFFER_NONCE_USED'));
+});
+test('a minimizer skips a 32B quote whose best-block reservation ledger has filled',async()=>{
+ const model='qwen/qwen3-32b-fp8';
+ const h=fixture([{minimum:100n,model,fullAtBest:true},{minimum:200n,model},{minimum:300n}]);
+ h.config.modelPreference.unshift(model);
+ const selected=await h.run();
+ assert.equal(selected.miner,h.records[1].miner);
+ assert.equal(selected.model,model);
+ assert.deepEqual(h.counters.proofs,[h.records[0].miner,h.records[1].miner]);
+ assert.ok(h.emit.some(event=>event.reason==='MINER_CAPACITY_FULL_RESELECT'));
 });
 test('an offer consumed during endpoint proof also falls through without returning a stale funding candidate',async()=>{
  const h=fixture([{minimum:100n,usedAfterProof:true},{minimum:200n}]);

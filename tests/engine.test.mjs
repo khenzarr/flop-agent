@@ -230,6 +230,31 @@ test('continuous purchases ignore a saved future pacing delay and advance immedi
  const rows=await store.list();assert.deepEqual(rows.map(r=>r.status),['COMPLETE','COMPLETE']);assert.deepEqual(rows.map(r=>r.task.id),['first','second']);assert.ok(!events.some(e=>e.event==='purchase-paced'));
 });
 
+test('a full miner is excluded from the next selection of the same job without a submission',async t=>{
+ const store=await fixture(t),root=resolve(store.root,'..'),alternative={...selected,miner:'alternate-miner'};
+ const first=runnerAdapter(selected),second=runnerAdapter(alternative);
+ await writeFile(resolve(root,'queue.json'),JSON.stringify([task]));
+ let selections=0;
+ const adapter={...first.adapter,account:async()=>({spendableRaw:'1000'}),prepare:async (draft,hooks)=>{
+  if(draft.miner===alternative.miner)return second.adapter.prepare(draft,hooks);
+  const prepared=await first.adapter.prepare(draft,hooks);
+  return {...prepared,execute:async()=>{throw Error('MINER_CAPACITY_FULL_RESELECT');}};
+ }};
+ await runAgent({root,config:{...config,tasks:{queueFile:'queue.json'},continuous:{enabled:true,directoryFile:'pool.json',reserveRaw:'0',checkSeconds:30}},
+  wallet:{address:'fixture'},adapter,faucet:{ensureFunds:async()=>({ready:true})},
+  discoverMiner:async ({config:round})=>{
+   if(selections++===0)return selected;
+   assert.ok(round.excludedMiners.includes(selected.miner));
+   return alternative;
+  }});
+ const rows=await store.list();
+ assert.deepEqual(rows.map(row=>row.status),['RESELECT','COMPLETE']);
+ assert.deepEqual(rows.map(row=>row.task.id),[task.id,task.id]);
+ assert.equal(rows[0].errorCode,'MINER_CAPACITY_FULL_RESELECT');
+ assert.equal(rows[0].journal.length,0);
+ assert.equal(rows[1].candidate.miner,alternative.miner);
+});
+
 test('a verified response awaiting background settlement is retained without reporting paid success',async t=>{
  const store=await fixture(t);const result=await executeRecorded({store,candidate,task,session:async h=>{await h.beforeWrite('chain-submit');await h.saveVerified({verified:true},{payable:'110'},'3');throw Object.assign(Error('pending'),{code:'RECONCILIATION_UNKNOWN'});}});
  assert.equal(result.status,'VERIFIED_PAYMENT_PENDING');assert.equal(result.output,'3');assert.ok(result.privateReceipt);assert.notEqual(result.settlementVerification,'FINALIZED_EXACT');

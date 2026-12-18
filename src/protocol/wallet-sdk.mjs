@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createMinerFetch } from './wallet-network.mjs';
 import { TESTNET_GENESIS } from './constants.mjs';
-import {offerNonceUsedAtBest,submitSignedHttp} from './rpc.mjs';
+import {assertMinerCapacity,offerNonceUsedAtBest,submitSignedHttp} from './rpc.mjs';
 import {classifyWalletFailure} from './errors.mjs';
 
 export const WALLET_SDK_VERSION = '0.17.2';
@@ -384,8 +384,9 @@ export class WalletSdkAdapter {
           if (used) throw fail('OFFER_NONCE_USED_RESELECT');
         };
         if (view.specVersion !== plan.specVersion) throw fail('WALLET_RUNTIME_CHANGED');
-        const best = BigInt((await waitRead(api.rpc.chain.getHeader())).number.toString());
-        if (best - view.block >= 32n || BigInt(api.consts.system.blockHashCount.toString()) < 64n) throw fail('WALLET_FINALITY_STALE');
+        const best = await waitRead(api.rpc.chain.getHeader());
+        const bestBlock = BigInt(best.number.toString());
+        if (bestBlock < view.block || bestBlock - view.block >= 32n || BigInt(api.consts.system.blockHashCount.toString()) < 64n) throw fail('WALLET_FINALITY_STALE');
         const external = { signPayload: async payload => {
           assertActive();
           if (walletSigned || payload.method !== plan.callHex || payload.address !== agentAddress
@@ -404,6 +405,7 @@ export class WalletSdkAdapter {
           assertActive(); return { id: result.id ?? 0, signature: result.signature };
         } };
         const era = api.registry.createType('ExtrinsicEra', { current: Number(view.block), period: 64 });
+        await assertMinerCapacity(api, sdk, miner, best.hash);
         await assertOfferUnusedAtBest();
         assertActive();
         await tx.signAsync(agentAddress, { signer: external, nonce, blockHash: view.head, era, tip: 0 });
@@ -412,12 +414,14 @@ export class WalletSdkAdapter {
         const [afterSigning, afterNonce] = await Promise.all([
           finalized(api, sdk), api.rpc.system.accountNextIndex(agentAddress),
         ]);
-        const afterBest = BigInt((await api.rpc.chain.getHeader()).number.toString());
-        const eraDeath = typeof era.death === 'function' ? BigInt(era.death(Number(view.block))) : view.block + 64n;
-        if (afterSigning.specVersion !== plan.specVersion || afterBest >= eraDeath
-          || numberString(afterNonce) !== nonce) throw fail('WALLET_APPROVAL_EXPIRED');
         if(offered&&(await afterSigning.at.query.computeChannel.usedOfferNonces(miner,BigInt(draft.offerNonce))).isSome)throw fail('OFFER_NONCE_USED_RESELECT');
-        // Check again after signing, before journaling or broadcasting the opening.
+        const afterBest = await api.rpc.chain.getHeader();
+        const afterBestBlock = BigInt(afterBest.number.toString());
+        const eraDeath = typeof era.death === 'function' ? BigInt(era.death(Number(view.block))) : view.block + 64n;
+        if (afterSigning.specVersion !== plan.specVersion || afterBestBlock >= eraDeath
+          || afterBestBlock < afterSigning.block || numberString(afterNonce) !== nonce) throw fail('WALLET_APPROVAL_EXPIRED');
+        // Recheck both contested resources after signing and before recording a submission.
+        await assertMinerCapacity(api, sdk, miner, afterBest.hash);
         await assertOfferUnusedAtBest();
         assertActive();
         chainSubmitted = true;

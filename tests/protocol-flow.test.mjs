@@ -52,7 +52,7 @@ function fixturePair(seed) {
 
 function protocolHarness({ prompt = 'A synthetic public task.', maxTokens = 700, offered = false, corruptReceipt = false, postFailure, malformedOpen = false, pendingAck = false, wireTurnDelayMs,
   visibilityFailures = 0, openFailureBody, openAttemptsChanged, wireDelayPhase, wireDelayMs,
-  holdCloseResponse = false, expiredDuringTurn = false, closeExpires = false, closeReadFailure = false, closeReportedTxHash = settleHash, usedOfferNonce=false,usedAtBest,holdSettlementSnapshot=false,reuseConnection = false, rawSigning = false } = {}) {
+  holdCloseResponse = false, expiredDuringTurn = false, closeExpires = false, closeReadFailure = false, closeReportedTxHash = settleHash, usedOfferNonce=false,usedAtBest,capacityAtBest,holdSettlementSnapshot=false,reuseConnection = false, rawSigning = false } = {}) {
   const funding = fixturePair(71); const miner = fixturePair(72);
   const enclave = cc.SessionKey.fromSeed(new Uint8Array(32).fill(73));
   const identity = { requestedSlug: 'fixture/model', registryModel: 'Fixture', registryVersion: '1',
@@ -84,12 +84,13 @@ function protocolHarness({ prompt = 'A synthetic public task.', maxTokens = 700,
       } },
     },
   };
+  const bestBlockHash='0x'+'22'.repeat(32);
   const bestNonceQuery = { usedOfferNonces: async () => ({isSome: usedAtBest ? usedAtBest(counts) : usedOfferNonce}) };
   const api = {
     query: {computeChannel: bestNonceQuery},
     genesisHash: hash(TESTNET_GENESIS), consts: { system: { blockHashCount: codec(100) }, babe: { expectedBlockTime: codec(1000) } },
     at: async () => at,
-    rpc: { chain: { getFinalizedHead: async () => hash(blockHash), getHeader: async () => ({ number: codec(expiredDuringTurn && counts.posts.includes('/session/turn') ? 1301 : (settledClaim ? (closeExpires ? 1301 : 101) : 100)) }),
+    rpc: { chain: { getFinalizedHead: async () => hash(blockHash), getHeader: async block => ({ hash: block??hash(bestBlockHash), number: codec(expiredDuringTurn && counts.posts.includes('/session/turn') ? 1301 : (settledClaim ? (closeExpires ? 1301 : 101) : 100)) }),
       getBlockHash: async () => hash(blockHash), getBlock: async () => ({ block: { extrinsics: [{
         isSigned: true, signer: codec(miner.address), hash: hash(settleHash),
         method: { section: 'computeChannel', method: 'settle', args: [settledClaim.channelId, settledClaim.finalRoot,
@@ -143,7 +144,9 @@ function protocolHarness({ prompt = 'A synthetic public task.', maxTokens = 700,
   const sdk = { ...official, ...cc, ...runtime, ...http, ...auth, ...submitter, ...compat, ...crypto, ...util,
     // The fixture replaces chain discovery only. Session orchestration, cryptographic
     // receipt verification, transaction watcher and every HTTP codec remain official.
-    readMinerCapacity: async () => ({ fits: true, rate: 1n }),
+    readMinerCapacity: async (_api,_miner,block) => block?.toHex()===bestBlockHash&&capacityAtBest
+      ? capacityAtBest(counts)
+      : { fits: true, rate: 1n },
     createDirectSessionRuntime: async () => ({
       agentAddress: funding.address, genesisHash: raw(TESTNET_GENESIS), maxDuration: 1200n, basePerTurn: 1n,
       offers:async()=>[{offer,minerSignature:offerSignature}], resolveIdentity: async () => identity, structuredChatOnly: async () => false, minerCalibrated: async () => true,
@@ -586,6 +589,34 @@ test('an unavailable best-state nonce check fails before any wallet or chain wri
  const h=protocolHarness({offered:true,usedAtBest:()=>{throw Error('RPC_UNAVAILABLE');}});
  const p=await h.adapter.prepare(h.draft,h.hooks);t.after(()=>p.dispose());
  await assert.rejects(p.execute(),error=>classifyWalletFailure(error).code==="WALLET_OFFER_UNAVAILABLE_RESELECT");
+ assert.deepEqual(h.counts.writes,[]);
+ assert.equal(h.counts.broadcasts,0);
+});
+
+test('a best block with no free miner capacity prevents signing', {timeout:15000}, async t=>{
+ const h=protocolHarness({offered:true,capacityAtBest:()=>({fits:false,rate:1n,reason:'fully_reserved'})});
+ const p=await h.adapter.prepare(h.draft,h.hooks);t.after(()=>p.dispose());
+ await assert.rejects(p.execute(),error=>classifyWalletFailure(error).code==='MINER_CAPACITY_FULL_RESELECT');
+ assert.equal(h.counts.signatures,0);
+ assert.deepEqual(h.counts.writes,[]);
+ assert.equal(h.counts.broadcasts,0);
+});
+
+test('miner capacity filled during signing prevents journaling and broadcasting the opening', {timeout:15000}, async t=>{
+ const h=protocolHarness({offered:true,capacityAtBest:counts=>counts.signatures
+   ? {fits:false,rate:1n,reason:'fully_reserved'}
+   : {fits:true,rate:1n}});
+ const p=await h.adapter.prepare(h.draft,h.hooks);t.after(()=>p.dispose());
+ await assert.rejects(p.execute(),error=>classifyWalletFailure(error).code==='MINER_CAPACITY_FULL_RESELECT');
+ assert.equal(h.counts.signatures,1);
+ assert.deepEqual(h.counts.writes.map(event=>event.kind),['wallet-sign']);
+ assert.equal(h.counts.broadcasts,0);
+});
+
+test('an unreadable best-block capacity ledger prevents signing', {timeout:15000}, async t=>{
+ const h=protocolHarness({offered:true,capacityAtBest:()=>{throw Error('RPC_UNAVAILABLE');}});
+ const p=await h.adapter.prepare(h.draft,h.hooks);t.after(()=>p.dispose());
+ await assert.rejects(p.execute(),error=>classifyWalletFailure(error).code==='MINER_CAPACITY_UNAVAILABLE_RESELECT');
  assert.deepEqual(h.counts.writes,[]);
  assert.equal(h.counts.broadcasts,0);
 });

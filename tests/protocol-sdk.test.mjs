@@ -30,7 +30,7 @@ function harness({ badGenesis = false, badSpec = false, badSignature = false, fe
   let tx;
   const api = { genesisHash: { toHex: () => badGenesis ? zero : TESTNET_GENESIS },
     consts: { system: { blockHashCount: val(100) } }, at: async () => at,
-    rpc: { chain: { getFinalizedHead: async () => hash(), getHeader: async () => ({ number: val(height) }), getBlockHash: async () => hash(),
+    rpc: { chain: { getFinalizedHead: async () => hash(), getHeader: async () => ({ number: val(height), hash: hash() }), getBlockHash: async () => hash(),
       getBlock: async () => ({ block: { extrinsics: [chainCall] } }) },
     state: { getRuntimeVersion: async () => ({ specVersion: val(badSpec ? 999 : 1014040), transactionVersion: val(2), specName: val('flop-testnet') }) },
     system: { chain: async () => val('FLOP Testnet'), accountNextIndex: async () => val(7) } },
