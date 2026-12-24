@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createMinerFetch } from './wallet-network.mjs';
-import { TESTNET_GENESIS } from './constants.mjs';
+import { TESTNET_GENESIS, inferencePriorityTip } from './constants.mjs';
 import {assertMinerCapacity,offerNonceUsedAtBest,submitSignedHttp} from './rpc.mjs';
 import {classifyWalletFailure} from './errors.mjs';
 
@@ -225,6 +225,7 @@ export class WalletSdkAdapter {
       || BigInt(draft.maxCostRaw) <= 0n
       || typeof draft.prompt !== 'string' || Buffer.byteLength(draft.prompt) > 128 * 1024) throw fail('WALLET_DRAFT_INVALID');
     const { sdk, api } = await this.connection();
+    const priorityTip=inferencePriorityTip(draft.totalCostLimitRaw);
     let intent; let plan; let claim; let verifiedReceipt; let observation; let approved = false; let disposed = false; let executionStarted = false;
     let gateResolve; let gateReject; let readyResolve; let readyReject;
     const gate = new Promise((resolve, reject) => { gateResolve = resolve; gateReject = reject; });
@@ -315,7 +316,7 @@ export class WalletSdkAdapter {
           const minimum = offered ? BigInt(args[0].min_escrow) : await minimumEscrow(api, sdk, view, miner, BigInt(value.maxDuration));
           if (BigInt(value.escrow) < minimum) throw Object.assign(fail('WALLET_ESCROW_TOO_LOW'), { minimumEscrowRaw: minimum.toString() });
           const tx = api.tx.computeChannel[method](...args); const accountNonce = numberString(await waitRead(api.rpc.system.accountNextIndex(agentAddress)));
-          const fee = BigInt((await waitRead(tx.paymentInfo(agentAddress, { tip: 0, nonce: accountNonce }))).partialFee.toString());
+          const fee = BigInt((await waitRead(tx.paymentInfo(agentAddress, { tip: priorityTip, nonce: accountNonce }))).partialFee.toString())+priorityTip;
           if(draft.totalCostLimitRaw!==undefined&&BigInt(value.escrow)+fee>BigInt(draft.totalCostLimitRaw)){
             throw fail('WALLET_TOTAL_COST_TOO_HIGH');
           }
@@ -326,7 +327,7 @@ export class WalletSdkAdapter {
           openingMethod = method;
           intent = { ...value, opening: offered ? "offer" : "force", preparedBlock: view.block.toString(), endpoint: draft.endpoint, accountNonce };
           plan = { channelId: value.channelId, nonce: value.nonce, callHex: tx.method.toHex(), escrowRaw: value.escrow,
-            feeEstimateRaw: fee.toString(), feeAllowanceRaw: draft.maxFeeRaw, agentAddress, miner, endpoint: draft.endpoint,
+            feeEstimateRaw: fee.toString(), priorityTipRaw:priorityTip.toString(), feeAllowanceRaw: draft.maxFeeRaw, agentAddress, miner, endpoint: draft.endpoint,
             model: value.model, modelHash: value.modelHash, measuredRoot: value.measuredRoot, decodePolicyHash: value.decodePolicyHash,
             precision: value.precision, maxDuration: value.maxDuration, genesisHash: TESTNET_GENESIS, rpc: WALLET_RPC,
             specVersion: view.specVersion, accountNonce, promptSha256: sha(draft.prompt), finalizedBlock: view.block.toString(),
@@ -373,7 +374,7 @@ export class WalletSdkAdapter {
         const nonce = numberString(await waitRead(api.rpc.system.accountNextIndex(agentAddress)));
         if (nonce !== plan.accountNonce) throw fail('WALLET_ACCOUNT_NONCE_CHANGED');
         if(draft.totalCostLimitRaw!==undefined){
-          const latestFee=BigInt((await waitRead(tx.paymentInfo(agentAddress,{tip:0,nonce}))).partialFee.toString());
+          const latestFee=BigInt((await waitRead(tx.paymentInfo(agentAddress,{tip:priorityTip,nonce}))).partialFee.toString())+priorityTip;
           if(BigInt(plan.escrowRaw)+latestFee>BigInt(draft.totalCostLimitRaw))throw fail('WALLET_TOTAL_COST_TOO_HIGH');
         }
         const view = await freshFinalized(api, sdk, this.now, abort.signal);
@@ -391,7 +392,7 @@ export class WalletSdkAdapter {
           assertActive();
           if (walletSigned || payload.method !== plan.callHex || payload.address !== agentAddress
             || payload.genesisHash.toLowerCase() !== TESTNET_GENESIS || BigInt(payload.nonce).toString() !== nonce
-            || Number(BigInt(payload.specVersion)) !== plan.specVersion || BigInt(payload.tip) !== 0n
+            || Number(BigInt(payload.specVersion)) !== plan.specVersion || BigInt(payload.tip) !== priorityTip
             || payload.blockHash?.toLowerCase() !== view.head.toHex().toLowerCase()
             || BigInt(payload.transactionVersion) !== 2n || payload.version !== 4) throw fail('WALLET_PAYLOAD_MISMATCH');
           walletSigned = true;
@@ -408,7 +409,7 @@ export class WalletSdkAdapter {
         await assertMinerCapacity(api, sdk, miner, best.hash);
         await assertOfferUnusedAtBest();
         assertActive();
-        await tx.signAsync(agentAddress, { signer: external, nonce, blockHash: view.head, era, tip: 0 });
+        await tx.signAsync(agentAddress, { signer: external, nonce, blockHash: view.head, era, tip: priorityTip });
         assertActive();
         // A human wallet prompt can outlive its mortal transaction. Never broadcast stale approval.
         const [afterSigning, afterNonce] = await Promise.all([
@@ -426,9 +427,9 @@ export class WalletSdkAdapter {
         assertActive();
         chainSubmitted = true;
         await oneShot('chain-submit', { channelId: plan.channelId, txHash: tx.hash.toHex(), callHex: plan.callHex,
-          accountNonce: nonce, eraBirth: view.block.toString(), eraPeriod: '64' });
+          accountNonce: nonce, priorityTipRaw:priorityTip.toString(), eraBirth: view.block.toString(), eraPeriod: '64' });
         const result = api.hasSubscriptions === false
-          ? await submitSignedHttp({api,tx,fromBlock:view.block,eraDeath})
+          ? await submitSignedHttp({api,tx,fromBlock:view.block,eraDeath,onAccepted:hooks.saveSubmission})
           : await sdk.watchTransaction(tx, { address: agentAddress, signer: external },
             { api, alreadySigned: true, waitForFinality: true });
         return { txHash: result.txHash.toHex(), events: sdk.mapChainEvents(result.events), blockHash: result.status.asFinalized.toHex() };

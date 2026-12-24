@@ -10,7 +10,20 @@ export function createRpcRouter({endpoints=RPC_ENDPOINTS,fetcher=fetch,now=Date.
   let response;try{response=await fetcher(node.url,{method:'POST',redirect:'error',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:++sequence,method,params}),signal:AbortSignal.timeout(15000)});}catch{node.until=now()+30000;throw fail('RPC_NETWORK_UNAVAILABLE',true);}
   if(!response.ok){const hint=response.headers.get('retry-after'),seconds=/^\d+$/.test(hint??'')?Number(hint):30;node.until=now()+Math.max(30000,seconds*1000);await response.body?.cancel();throw fail(response.status===429?'RPC_RATE_LIMITED':'RPC_HTTP_UNAVAILABLE',response.status===429||response.status>=500);}
   let body;try{body=await response.json();}catch{throw fail('RPC_RESPONSE_INVALID',true);}
-  if(body.error){const rate=/rate|too many/i.test(String(body.error.message??''));if(rate)node.until=now()+30000;throw fail(rate?'RPC_RATE_LIMITED':'RPC_RESPONSE_ERROR',rate);}
+  if(body.error){
+   const code=body.error.code;
+   // AlreadyImported is ambiguous. Other explicit pool rejections never accepted this submission.
+   if(method==='author_submitExtrinsic'&&[1010,1011,1012,1014,1015,1016,1017,1018].includes(code)){
+    const detail=typeof body.error.data==='string'?body.error.data.toLowerCase():'';
+    const reason=detail.includes('bad signature')?'BAD_SIGNATURE':detail.includes('outdated')?'STALE_NONCE'
+     :detail.includes('future')?'FUTURE_NONCE':detail.includes('payment')||detail.includes('pay some fees')?'PAYMENT'
+     :({1011:'UNKNOWN_VALIDITY',1012:'BANNED',1014:'PRIORITY_TOO_LOW',1015:'POOL_FULL',1016:'DROPPED'})[code]??'INVALID';
+    throw Object.assign(fail('RPC_TRANSACTION_REJECTED'),{rpcErrorCode:code,rpcReason:reason});
+   }
+   const rate=/rate|too many/i.test(String(body.error.message??''));
+   if(rate)node.until=now()+30000;
+   throw fail(rate?'RPC_RATE_LIMITED':'RPC_RESPONSE_ERROR',rate);
+  }
   if(!Object.hasOwn(body,'result'))throw fail('RPC_RESPONSE_INVALID',true);return body.result;
  }
  async function verify(node){
@@ -18,14 +31,16 @@ export function createRpcRouter({endpoints=RPC_ENDPOINTS,fetcher=fetch,now=Date.
   node.verification??=request(node,'chain_getBlockHash',[0]).then(genesis=>{if(genesis?.toLowerCase()!==TESTNET_GENESIS)throw fail('NETWORK_IDENTITY_UNVERIFIED');node.verified=true;}).finally(()=>{node.verification=null;});
   return node.verification;
  }
+ // The public read replica can retain a transaction that the official ingress has not received.
+ const submitNodes=[...nodes.filter(node=>node.url===RPC_ENDPOINTS[1]),...nodes.filter(node=>node.url!==RPC_ENDPOINTS[1])];
  const isRead=method=>/^(chain_get|state_get|state_query|state_call$|payment_query)/.test(method)||['rpc_methods','system_chain','system_name','system_version','system_properties','system_health','system_accountNextIndex'].includes(method);
  return {async send(method,params=[]){
   const write=method==='author_submitExtrinsic';if(!write&&!isRead(method))throw fail('RPC_METHOD_REFUSED');
   let last=fail('RPC_UNAVAILABLE',true);
-  for(const node of nodes){
+  for(const node of write||method==='system_accountNextIndex'?submitNodes:nodes){
    if(node.until>now())continue;
    try{await verify(node);}catch(e){last=e;if(!e.retryable)throw e;continue;}
-   if(write){try{return await request(node,method,params);}catch{throw fail('RPC_SUBMISSION_UNCONFIRMED');}}
+   if(write){try{return await request(node,method,params);}catch(error){if(error.code==='RPC_TRANSACTION_REJECTED')throw error;throw fail('RPC_SUBMISSION_UNCONFIRMED');}}
    try{return await request(node,method,params);}catch(e){last=e;if(!e.retryable)throw e;}
   }
   throw last;
@@ -64,10 +79,11 @@ export async function assertMinerCapacity(api,sdk,miner,bestHash){
 }
 
 /** A lost send response is reconciled by reading; the signed transaction is never sent twice. */
-export async function submitSignedHttp({api,tx,fromBlock,eraDeath,pause=sleep,now=Date.now,maxWaitMs=180000}){
- const expected=tx.hash.toHex();let next=BigInt(fromBlock),lastHead=-1n,lastError,started=now();
- try{const submitted=await api.rpc.author.submitExtrinsic(tx.toHex());if(submitted.toHex().toLowerCase()!==expected.toLowerCase())throw fail('RPC_SUBMITTED_HASH_MISMATCH');}
- catch(e){lastError=e;}
+export async function submitSignedHttp({api,tx,fromBlock,eraDeath,pause=sleep,now=Date.now,maxWaitMs=180000,onAccepted}){
+ const expected=tx.hash.toHex();let next=BigInt(fromBlock),lastHead=-1n,lastError,started=now(),accepted=false;
+ try{const submitted=await api.rpc.author.submitExtrinsic(tx.toHex());if(submitted.toHex().toLowerCase()!==expected.toLowerCase())throw fail('RPC_SUBMITTED_HASH_MISMATCH');accepted=true;}
+ catch(e){if(e.code==='RPC_TRANSACTION_REJECTED')throw e;lastError=e;}
+ if(accepted)await onAccepted?.({txHash:expected,status:'RPC_ACCEPTED'});
  for(;;){
   if(now()-started>maxWaitMs)throw Object.assign(fail('RPC_SUBMISSION_UNCONFIRMED'),{txHash:expected});
   try{

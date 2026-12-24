@@ -4,6 +4,7 @@ import {resolve} from 'node:path';
 import {Store,quarantineInterrupted} from './store.mjs';
 import {randomTask,assessOutput} from './tasks.mjs';
 import {benchmarkCalibration, benchmarkFits, QWEN_32B} from './benchmark.mjs';
+import {INFERENCE_PRIORITY_TIP_RAW} from './protocol/constants.mjs';
 import {classifyWalletFailure} from './protocol/errors.mjs';
 import {discover} from './discovery.mjs';
 import {WalletSdkAdapter} from './protocol/wallet-sdk.mjs';
@@ -33,6 +34,7 @@ export async function executeRecorded({store,candidate,task,session,paymentAddre
  const hooks={id,
   saveIntent:async intent=>store.update(id,r=>{r.privateIntent=intent;}),
   beforeWrite:async(kind,data={})=>store.update(id,r=>{r.journal.push({kind,at:new Date().toISOString(),...data});r.status=kind==='wallet-sign'?'SIGNING':r.privateReceipt?'VERIFIED_PAYMENT_PENDING':'RUNNING';}),
+  saveSubmission:async submission=>store.update(id,r=>{r.rpcSubmission={...submission,at:new Date().toISOString()};}),
   saveCloseDelivery:async delivery=>store.update(id,r=>{r.closeDelivery=delivery;}),
   saveVerified:async(receipt,claim,reply)=>store.update(id,r=>{r.privateReceipt=receipt;r.privateClaim=claim;if(reply!==undefined)r.output=reply;r.status='VERIFIED_PAYMENT_PENDING';}),
  };
@@ -43,6 +45,10 @@ export async function executeRecorded({store,candidate,task,session,paymentAddre
   await store.update(id,r=>{r.status=r.journal.some(j=>['chain-submit','miner-post'].includes(j.kind))?'UNKNOWN':'FAILED_NO_SEND';const code=error?.code??error?.message;const classified=classifyWalletFailure(error);r.errorCode=typeof code==='string'&&/^[A-Z][A-Z0-9_]{2,79}$/.test(code)?code:classified.code==='WALLET_EXECUTION_REFUSED'?'SESSION_UNCONFIRMED':classified.code;if(r.status==='FAILED_NO_SEND'&&['MINIMUM_CHANGED_RESELECT','IDENTITY_CHANGED_RESELECT','OFFER_EXPIRED_RESELECT','OFFER_NONCE_USED_RESELECT','WALLET_OFFER_UNAVAILABLE_RESELECT','MINER_CAPACITY_FULL_RESELECT','MINER_CAPACITY_UNAVAILABLE_RESELECT'].includes(classified.code.endsWith('_RESELECT')?classified.code:code))r.status='RESELECT';
   if(r.status==='FAILED_NO_SEND'&&code==='WALLET_BALANCE_INSUFFICIENT'&&/^[1-9][0-9]*$/.test(error?.requiredRaw??'')){
    r.status='WAITING_FUNDS';r.requiredRaw=error.requiredRaw;if(/^(0|[1-9][0-9]*)$/.test(error.spendableRaw??''))r.spendableRaw=error.spendableRaw;
+  }
+  if(classified.code==='RPC_TRANSACTION_REJECTED'&&!r.journal.some(j=>j.kind==='miner-post')){
+   r.status='RESELECT';r.fundingOutcome='RPC_REJECTED_BEFORE_INCLUSION';
+   r.rpcRejection={reason:classified.rpcReason,code:classified.rpcErrorCode};
   }
   if(classified.minerPhase){r.minerPhase=classified.minerPhase;r.minerHttpStatus=classified.minerHttpStatus;}
   if(classified.code==='TRANSACTION_FINALIZED_FAILED'&&r.journal.some(j=>j.kind==='chain-submit')&&!r.journal.some(j=>j.kind==='miner-post')){r.status='FAILED_ON_CHAIN';r.fundingOutcome='FINALIZED_REJECTED';}
@@ -152,7 +158,7 @@ export async function runAgent({root,config,wallet,dryRun=false,once=false,emit=
       const lease=await adapter.connection();let prepared;
       const cancel=async()=>{abortRequested=true;await prepared?.dispose();};cancelActive=cancel;
       try{
-       const signPayload=createHeadlessSigner(lease.api,wallet);
+       const signPayload=createHeadlessSigner(lease.api,wallet,{maxTipRaw:INFERENCE_PRIORITY_TIP_RAW});
        prepared=await adapter.prepare({address:wallet.address,miner:candidate.miner,endpoint:candidate.endpoint,model:candidate.model,prompt:task.prompt,maxTokens:task.maxTokens,deferSettlement:!!continuous,maxFeeMultiplierRaw:continuous?0n:undefined,maxDurationSeconds:discoveryConfig.channelDurationSeconds,maxCostRaw:candidate.escrowRaw,totalCostLimitRaw:discoveryConfig.maximumTotalCostRaw,maxFeeRaw:'0',opening:candidate.opening,indexerUrl:discoveryConfig.officialOffers,offerSignature:candidate.offerSignature,offerNonce:candidate.offerNonce}, {...hooks,signPayload});
        if(abortRequested||stopping)throw Error('WALLET_EXECUTION_STOPPED');
        if(continuous){

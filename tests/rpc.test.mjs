@@ -29,3 +29,48 @@ test('failed finalized dispatch cannot become a successful session',async()=>{
 test('an absent transaction is scanned through its full mortal window before being declared expired',async()=>{
  const h=pollFixture({include:false});await assert.rejects(submitSignedHttp({...h,fromBlock:100n,eraDeath:102n}),e=>e.code==='TRANSACTION_EXPIRED_UNINCLUDED'&&e.expiredUnincluded===true);assert.equal(h.sends,1);
 });
+
+test('reads use the first healthy replica and new submissions use official ingress',async()=>{
+ const calls=[];
+ const r=createRpcRouter({spacingMs:0,fetcher:async(url,o)=>{
+  const q=JSON.parse(o.body);calls.push({url,method:q.method});
+  return response(q.method==='chain_getBlockHash'?TESTNET_GENESIS:'0x12');
+ }});
+ await r.send('state_getStorage',['key']);
+ await r.send('system_accountNextIndex',['payer']);
+ await r.send('author_submitExtrinsic',['0xsigned']);
+ assert.equal(calls.find(x=>x.method==='state_getStorage').url,'https://flop-testnet-rpc.publicnode.com');
+ assert.equal(calls.find(x=>x.method==='system_accountNextIndex').url,'https://testnet.flop.network/');
+ assert.deepEqual(calls.filter(x=>x.method==='author_submitExtrinsic').map(x=>x.url),['https://testnet.flop.network/']);
+});
+test('an explicit pool rejection is returned immediately without retrying a second endpoint',async()=>{
+ const calls=[];
+ const r=createRpcRouter({endpoints:['https://a.example','https://b.example'],spacingMs:0,fetcher:async(url,o)=>{
+  const q=JSON.parse(o.body);calls.push({url,method:q.method});
+  return q.method==='chain_getBlockHash'?response(TESTNET_GENESIS)
+   :new Response(JSON.stringify({error:{code:1010,message:'Invalid Transaction',data:'Transaction has a bad signature'}}));
+ }});
+ await assert.rejects(r.send('author_submitExtrinsic',['0xsigned']),e=>e.code==='RPC_TRANSACTION_REJECTED'&&e.rpcReason==='BAD_SIGNATURE');
+ assert.equal(calls.filter(x=>x.method==='author_submitExtrinsic').length,1);
+});
+test('a refused pool submission never scans the transaction mortality window',async()=>{
+ const h=pollFixture();
+ h.api.rpc.author.submitExtrinsic=async()=>{throw Object.assign(Error('RPC_TRANSACTION_REJECTED'),{code:'RPC_TRANSACTION_REJECTED'});};
+ h.api.rpc.chain.getFinalizedHead=async()=>{throw Error('POLL_AFTER_DEFINITIVE_REJECTION');};
+ await assert.rejects(submitSignedHttp({...h,fromBlock:100n,eraDeath:164n}),e=>e.code==='RPC_TRANSACTION_REJECTED');
+});
+test('accepted submission is recorded before watching finality',async()=>{
+ const h=pollFixture(),accepted=[];
+ await submitSignedHttp({...h,fromBlock:100n,eraDeath:164n,onAccepted:async value=>accepted.push(value)});
+ assert.deepEqual(accepted,[{txHash:h.tx.hash.toHex(),status:'RPC_ACCEPTED'}]);
+});
+test('an ambiguous official submission cannot be replayed to the read replica',async()=>{
+ const calls=[];
+ const r=createRpcRouter({spacingMs:0,fetcher:async(url,o)=>{
+  const q=JSON.parse(o.body);
+  if(q.method==='chain_getBlockHash')return response(TESTNET_GENESIS);
+  calls.push(url);throw Error('network lost response');
+ }});
+ await assert.rejects(r.send('author_submitExtrinsic',['0xsigned']),/RPC_SUBMISSION_UNCONFIRMED/);
+ assert.deepEqual(calls,['https://testnet.flop.network/']);
+});

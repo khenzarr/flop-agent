@@ -275,3 +275,14 @@ test('32B variants preserve every benchmark kind while fitting the smaller conte
   assert.ok(Buffer.byteLength(compact.prompt)+512+compact.maxTokens<=16384);
  }
 });
+test('a definitive RPC pool rejection releases the job for a new miner and keeps public diagnostics',async t=>{
+ const store=await fixture(t);
+ const inner=Object.assign(Error('RPC_TRANSACTION_REJECTED'),{code:'RPC_TRANSACTION_REJECTED',rpcReason:'PRIORITY_TOO_LOW',rpcErrorCode:1014});
+ const result=await executeRecorded({store,candidate,task,session:async hooks=>{
+  await hooks.beforeWrite('chain-submit',{txHash:'0x'+'11'.repeat(32)});
+  throw Object.assign(Error('SDK wrapper'),{cause:inner});
+ }});
+ assert.equal(result.status,'RESELECT');
+ assert.equal(result.fundingOutcome,'RPC_REJECTED_BEFORE_INCLUSION');
+ assert.deepEqual(result.rpcRejection,{reason:'PRIORITY_TOO_LOW',code:1014});
+});

@@ -1,5 +1,5 @@
 // Derived from the independently verified BLACKBOX Testnet adapter; standalone copy.
-export const WALLET_SAFE_CODES = new Set(['WALLET_OFFER_UNAVAILABLE_RESELECT','OFFER_NONCE_USED_RESELECT','MINER_CAPACITY_FULL_RESELECT','MINER_CAPACITY_UNAVAILABLE_RESELECT','TRANSACTION_FINALIZED_FAILED','TRANSACTION_EXPIRED_UNINCLUDED','WALLET_NOT_CONNECTED', 'WALLET_BUSY', 'WALLET_APPROVAL_CHANGED', 'WALLET_APPROVAL_EXPIRED',
+export const WALLET_SAFE_CODES = new Set(['WALLET_OFFER_UNAVAILABLE_RESELECT','OFFER_NONCE_USED_RESELECT','MINER_CAPACITY_FULL_RESELECT','MINER_CAPACITY_UNAVAILABLE_RESELECT','TRANSACTION_FINALIZED_FAILED','RPC_TRANSACTION_REJECTED','TRANSACTION_EXPIRED_UNINCLUDED','WALLET_NOT_CONNECTED', 'WALLET_BUSY', 'WALLET_APPROVAL_CHANGED', 'WALLET_APPROVAL_EXPIRED',
   'WALLET_PREVIEW_EXPIRED', 'WALLET_REQUEST_INVALID', 'WALLET_SIGNATURE_REFUSED', 'WALLET_SIGNATURE_INVALID',
   'WALLET_NETWORK_REFUSED', 'WALLET_RUNTIME_UNSUPPORTED', 'WALLET_BALANCE_LOW', 'WALLET_FEE_TOO_HIGH',
   'WALLET_MINER_NOT_READY', 'WALLET_MINER_PROBE_TIMEOUT', 'WALLET_MINER_PROBE_UNAVAILABLE',
@@ -58,7 +58,11 @@ export function classifyWalletFailure(error, fallback = 'WALLET_EXECUTION_REFUSE
       if (typeof code !== 'string' || !safeCodes.has(code)) continue;
       const minimum = code === 'WALLET_ESCROW_TOO_LOW' ? ownData(value, 'minimumEscrowRaw') : undefined;
       const fee = code === 'WALLET_FEE_ALLOWANCE_EXCEEDED' ? ownData(value, 'feeEstimateRaw') : undefined;
-      const result = { code, ...minerFailureFields(value, code), ...(typeof minimum === 'string' && /^[1-9][0-9]{0,39}$/.test(minimum) ? { minimumEscrowRaw: minimum } : {}),
+      const rpcReason=code==='RPC_TRANSACTION_REJECTED'?ownData(value,'rpcReason'):undefined;
+      const rpcErrorCode=code==='RPC_TRANSACTION_REJECTED'?ownData(value,'rpcErrorCode'):undefined;
+      const rpcFields=['BAD_SIGNATURE','STALE_NONCE','FUTURE_NONCE','PAYMENT','UNKNOWN_VALIDITY','BANNED','PRIORITY_TOO_LOW','POOL_FULL','DROPPED','INVALID'].includes(rpcReason)
+        &&[1010,1011,1012,1014,1015,1016,1017,1018].includes(rpcErrorCode)?{rpcReason,rpcErrorCode}:{};
+      const result = { code, ...rpcFields, ...minerFailureFields(value, code), ...(typeof minimum === 'string' && /^[1-9][0-9]{0,39}$/.test(minimum) ? { minimumEscrowRaw: minimum } : {}),
         ...(typeof fee === 'string' && /^[1-9][0-9]{0,39}$/.test(fee) ? { feeEstimateRaw: fee } : {}) };
       if (!genericFailureCodes.has(code)) return result;
       generic ??= result;

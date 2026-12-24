@@ -50,7 +50,7 @@ function fixturePair(seed) {
     sign: payload => `0x${Buffer.from([1, ...crypto.sr25519Sign(payload, pair)]).toString('hex')}` };
 }
 
-function protocolHarness({ prompt = 'A synthetic public task.', maxTokens = 700, offered = false, corruptReceipt = false, postFailure, malformedOpen = false, pendingAck = false, wireTurnDelayMs,
+function protocolHarness({ expectedTip=0n,walletFree=10000n,prompt = 'A synthetic public task.', maxTokens = 700, offered = false, corruptReceipt = false, postFailure, malformedOpen = false, pendingAck = false, wireTurnDelayMs,
   visibilityFailures = 0, openFailureBody, openAttemptsChanged, wireDelayPhase, wireDelayMs,
   holdCloseResponse = false, expiredDuringTurn = false, closeExpires = false, closeReadFailure = false, closeReportedTxHash = settleHash, usedOfferNonce=false,usedAtBest,capacityAtBest,holdSettlementSnapshot=false,reuseConnection = false, rawSigning = false } = {}) {
   const funding = fixturePair(71); const miner = fixturePair(72);
@@ -74,7 +74,7 @@ function protocolHarness({ prompt = 'A synthetic public task.', maxTokens = 700,
     consts: { computeChannel: { unconsentedReservationTariff: codec(1), maxUnconsentedSessionBlocks: codec(1200) },
       balances: { existentialDeposit: codec(10) } },
     query: {
-      system: { account: async () => ({ data: { free: codec(10000), frozen: codec(0) } }),
+      system: { account: async () => ({ data: { free: codec(walletFree), frozen: codec(0) } }),
         events: async () => settledClaim ? [{ phase: { isApplyExtrinsic: true, asApplyExtrinsic: { toNumber: () => 0 } },
           event: { section: 'computeChannel', method: 'Settled', data: [raw(privateIntent.channelId), codec(1990), codec(10), codec(settledClaim.aggregateGn), { isTrue: true }] } }] : [] },
       timestamp: { now: async () => codec(Date.now()) },
@@ -104,9 +104,9 @@ function protocolHarness({ prompt = 'A synthetic public task.', maxTokens = 700,
       return { method: { toHex: () => '0x010203' }, hash: hash(openHash), paymentInfo: async () => ({ partialFee: codec(2) }),
         signAsync: async (address, options) => {
           counts.signatures++;
-          assert.equal(address, funding.address); assert.equal(options.nonce, '7'); assert.equal(options.tip, 0);
+          assert.equal(address, funding.address); assert.equal(options.nonce, '7'); assert.equal(BigInt(options.tip), expectedTip);
           await options.signer.signPayload({ address, method: '0x010203', genesisHash: TESTNET_GENESIS,
-            blockHash, transactionVersion: '0x02', nonce: '0x07', specVersion: '1014042', tip: '0x00', version: 4 });
+            blockHash, transactionVersion: '0x02', nonce: '0x07', specVersion: '1014042', tip: '0x'+BigInt(options.tip).toString(16), version: 4 });
         },
         send: callback => {
           counts.broadcasts++; counts.timeline.push('broadcast');
@@ -645,6 +645,25 @@ test('every generated benchmark completes the signed transport flow within the t
 test('a signed offer over its total cost ceiling is refused before wallet signing', async()=>{
  const h=protocolHarness({offered:true});
  await assert.rejects(h.adapter.prepare({...h.draft,totalCostLimitRaw:h.draft.maxCostRaw},h.hooks), /WALLET_TOTAL_COST_TOO_HIGH/);
+ assert.equal(h.counts.signatures,0);
+ assert.equal(h.counts.broadcasts,0);
+});
+
+test('priority tip is counted with the opening fee and escrow inside the total budget', {timeout:15000}, async t=>{
+ const tip=1000000000000n,h=protocolHarness({offered:true,expectedTip:tip,walletFree:2n*10n**18n});
+ h.draft.totalCostLimitRaw=(2n*10n**18n).toString();
+ const prepared=await h.adapter.prepare(h.draft,h.hooks);t.after(()=>prepared.dispose());
+ assert.equal(prepared.plan.priorityTipRaw,tip.toString());
+ assert.equal(prepared.plan.feeEstimateRaw,(tip+2n).toString());
+ const result=await prepared.execute();
+ assert.equal(result.settlementVerification,'FINALIZED_EXACT');
+ assert.equal(h.counts.broadcasts,1);
+});
+
+test('a quote that only fits when the priority tip is omitted cannot sign', {timeout:15000},async()=>{
+ const tip=1000000000000n,h=protocolHarness({offered:true,walletFree:2n*10n**18n});
+ h.draft.totalCostLimitRaw=(2000n+2n+tip-1n).toString();
+ await assert.rejects(h.adapter.prepare(h.draft,h.hooks),error=>classifyWalletFailure(error).code==='WALLET_TOTAL_COST_TOO_HIGH');
  assert.equal(h.counts.signatures,0);
  assert.equal(h.counts.broadcasts,0);
 });

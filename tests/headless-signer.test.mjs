@@ -20,3 +20,11 @@ test('wrong wallet, genesis, tip or transaction version never reaches signing',a
  for(const change of [{address:'invalid'},{genesisHash:'0x'+'00'.repeat(32)},{tip:'1'},{transactionVersion:3}]) await assert.rejects(sign({...payload(p),...change}),/WALLET_PAYLOAD_MISMATCH/);
  assert.equal(signed,0);
 });
+
+test('an inference signer permits only the explicitly bounded priority tip',async()=>{
+ const p=pair(),raw=new Uint8Array(100).fill(9),maximum=1000000000000n;
+ const signer=createHeadlessSigner({registry:{createType:()=>({toU8a:()=>raw})}},p,{maxTipRaw:maximum});
+ const result=await signer({...payload(p),tip:'0x'+maximum.toString(16)});
+ assert.equal(signatureVerify(raw,result.signature,p.address).isValid,true);
+ await assert.rejects(signer({...payload(p),tip:(maximum+1n).toString()}),/WALLET_PAYLOAD_MISMATCH/);
+});

@@ -3,6 +3,7 @@ import {readFile} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {decodeAddress,encodeAddress} from '@polkadot/util-crypto';
 import {u8aToHex} from '@polkadot/util';
+import {inferencePriorityTip} from './protocol/constants.mjs';
 import {Store} from './store.mjs';
 import {assertMinerCapacity,offerNonceUsedAtBest} from './protocol/rpc.mjs';
 import {benchmarkCalibration, benchmarkFits, benchmarkWorkBound, QWEN_32B, QWEN_32B_DIRECTORY_HINT} from './benchmark.mjs';
@@ -121,14 +122,14 @@ function recentDeliveryRates(records, now=Date.now()){
  return byMiner;
 }
 
-async function estimateOpeningFee(api,address,nonce,signed,identity,escrow){
+async function estimateOpeningFee(api,address,nonce,signed,identity,escrow,tip=0n){
  const [method,args]=computeChannel.offerOpenCall({
   offer:signed.offer,minerSignature:signed.minerSignature,
   measuredRoot:identity.measuredRoot,decodePolicyHash:identity.decodePolicyHash,
   // Fixed-width placeholders preserve call size. paymentInfo never broadcasts.
   agentKey:new Uint8Array(32),agentSignature:new Uint8Array(64),escrow,
  });
- const fee=await api.tx.computeChannel[method](...args).paymentInfo(address,{tip:0,nonce});
+ const fee=await api.tx.computeChannel[method](...args).paymentInfo(address,{tip,nonce});
  return BigInt(fee.partialFee.toString());
 }
 
@@ -205,12 +206,13 @@ export async function discover({adapter,config,root,address,task,task32b,history
     let cost;
     if(optimizeCost){
       const nonce=await (feeNonce??=api.rpc.system.accountNextIndex(address));
-      const fee=await estimateFee(api,address,nonce.toString(),signed,identity,escrow);
+      const tip=inferencePriorityTip(config.maximumTotalCostRaw);
+      const fee=await estimateFee(api,address,nonce.toString(),signed,identity,escrow,tip)+tip;
       const total=escrow+fee;
       if(total>BigInt(config.maximumTotalCostRaw))throw Error('OPENING_COST_TOO_HIGH');
       const stats=delivery.get(row.miner+'|'+row.model);
       const deliveryRatePpm=stats?Math.floor(1000000*stats.completed/stats.attempts):750000;
-      cost={estimatedOpeningFeeRaw:fee.toString(),estimatedTotalCostRaw:total.toString(),deliveryRatePpm};
+      cost={estimatedPriorityTipRaw:tip.toString(),estimatedOpeningFeeRaw:fee.toString(),estimatedTotalCostRaw:total.toString(),deliveryRatePpm};
     }
     return {...row,identity,signed,...cost,...(workBound===undefined?{}:{workloadGnUpperBound:workBound.toString()}),...(config.paymentFloorRaw?{paymentFloorRaw:config.paymentFloorRaw}:{}),measuredRoot:u8aToHex(identity.measuredRoot),decodePolicyHash:u8aToHex(identity.decodePolicyHash),minimumRaw:minimum.toString(),offerMinimumRaw:signed.offer.minEscrow.toString(),forceMinimumRaw:forceMinimum.toString(),escrowRaw:escrow.toString(),offerNonce:signed.offer.nonce.toString(),registryModel:identity.registryModel,registryVersion:identity.registryVersion,offerExpiry:signed.offer.expiry.toString(),offerSignature:u8aToHex(signed.minerSignature),enclaveKey:u8aToHex(signed.offer.enclaveKey)};
    }catch(error){emit({event:'candidate-unavailable',miner:row.miner,model:row.model,reason:safeReason(error)});return null;}
