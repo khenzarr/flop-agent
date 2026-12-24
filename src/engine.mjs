@@ -4,7 +4,6 @@ import {resolve} from 'node:path';
 import {Store,quarantineInterrupted} from './store.mjs';
 import {randomTask,assessOutput} from './tasks.mjs';
 import {benchmarkCalibration, benchmarkFits, QWEN_32B} from './benchmark.mjs';
-import {INFERENCE_PRIORITY_TIP_RAW} from './protocol/constants.mjs';
 import {classifyWalletFailure} from './protocol/errors.mjs';
 import {discover} from './discovery.mjs';
 import {WalletSdkAdapter} from './protocol/wallet-sdk.mjs';
@@ -158,8 +157,8 @@ export async function runAgent({root,config,wallet,dryRun=false,once=false,emit=
       const lease=await adapter.connection();let prepared;
       const cancel=async()=>{abortRequested=true;await prepared?.dispose();};cancelActive=cancel;
       try{
-       const signPayload=createHeadlessSigner(lease.api,wallet,{maxTipRaw:INFERENCE_PRIORITY_TIP_RAW});
-       prepared=await adapter.prepare({address:wallet.address,miner:candidate.miner,endpoint:candidate.endpoint,model:candidate.model,prompt:task.prompt,maxTokens:task.maxTokens,deferSettlement:!!continuous,maxFeeMultiplierRaw:continuous?0n:undefined,maxDurationSeconds:discoveryConfig.channelDurationSeconds,maxCostRaw:candidate.escrowRaw,totalCostLimitRaw:discoveryConfig.maximumTotalCostRaw,maxFeeRaw:'0',opening:candidate.opening,indexerUrl:discoveryConfig.officialOffers,offerSignature:candidate.offerSignature,offerNonce:candidate.offerNonce}, {...hooks,signPayload});
+       const signPayload=createHeadlessSigner(lease.api,wallet,{maxTipRaw:BigInt(candidate.estimatedPriorityTipRaw??0)});
+       prepared=await adapter.prepare({address:wallet.address,miner:candidate.miner,endpoint:candidate.endpoint,model:candidate.model,prompt:task.prompt,maxTokens:task.maxTokens,deferSettlement:!!continuous,maxFeeMultiplierRaw:continuous?0n:undefined,maxDurationSeconds:discoveryConfig.channelDurationSeconds,maxCostRaw:candidate.escrowRaw,totalCostLimitRaw:discoveryConfig.maximumTotalCostRaw,priorityTipRaw:candidate.estimatedPriorityTipRaw,maxFeeRaw:'0',opening:candidate.opening,indexerUrl:discoveryConfig.officialOffers,offerSignature:candidate.offerSignature,offerNonce:candidate.offerNonce}, {...hooks,signPayload});
        if(abortRequested||stopping)throw Error('WALLET_EXECUTION_STOPPED');
        if(continuous){
         await store.update(hooks.id,r=>{r.openingFeeEstimateRaw=prepared.plan.feeEstimateRaw??'0';});

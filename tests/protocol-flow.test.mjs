@@ -667,3 +667,13 @@ test('a quote that only fits when the priority tip is omitted cannot sign', {tim
  assert.equal(h.counts.signatures,0);
  assert.equal(h.counts.broadcasts,0);
 });
+
+test('the measured market tip is preserved exactly through signing and total fee accounting', {timeout:15000},async t=>{
+ const tip=200000000000000000n,h=protocolHarness({offered:true,expectedTip:tip,walletFree:2n*10n**18n});
+ h.draft.totalCostLimitRaw=(2n*10n**18n).toString();
+ h.draft.priorityTipRaw=tip.toString();
+ const prepared=await h.adapter.prepare(h.draft,h.hooks);t.after(()=>prepared.dispose());
+ assert.equal(prepared.plan.priorityTipRaw,tip.toString());
+ assert.equal(prepared.plan.feeEstimateRaw,(tip+2n).toString());
+ assert.equal((await prepared.execute()).settlementVerification,'FINALIZED_EXACT');
+});

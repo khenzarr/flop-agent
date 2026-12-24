@@ -133,6 +133,15 @@ async function estimateOpeningFee(api,address,nonce,signed,identity,escrow,tip=0
  return BigInt(fee.partialFee.toString());
 }
 
+export async function readOpeningPriorityTip(api,head,block){
+ const earlier=await Promise.all(Array.from({length:Number(block<3n?block:3n)},(_,index)=>api.rpc.chain.getBlockHash(block-BigInt(index+1))));
+ const blocks=await Promise.all([head,...earlier].map(hash=>api.rpc.chain.getBlock(hash)));
+ const tips=blocks.flatMap(({block})=>block.extrinsics)
+  .filter(tx=>tx.isSigned&&tx.method.section==='computeChannel'&&['openChannelWithOffer','openChannelWithProfiledOffer'].includes(tx.method.method))
+  .map(tx=>BigInt(tx.tip.toString())).sort(compareRaw);
+ return tips.length?tips[Math.min(tips.length-1,Math.floor(tips.length*0.75))]:inferencePriorityTip(2n*10n**18n);
+}
+
 export async function discover({adapter,config,root,address,task,task32b,history=[],emit=()=>{},dependencies={}}){
  const readDirectory=dependencies.getDirectory??getDirectory;
  const createRuntime=dependencies.createRuntime??createDirectSessionRuntime;
@@ -156,7 +165,7 @@ export async function discover({adapter,config,root,address,task,task32b,history
  const started=Date.now();let priced=0,verified=0;
  const identities=new Map(),terms=new Map(),capacities=new Map(),workBounds=new Map(),calibrations=new Map();
  const longBenchmark=task?.workloadVersion===4;
- let feeNonce;
+ let feeNonce,priorityTarget;
  const memo=(map,key,action)=>{if(!map.has(key))map.set(key,Promise.resolve().then(action));return map.get(key);};
  try{
   const head=view?.head??await api.rpc.chain.getFinalizedHead();
@@ -206,8 +215,13 @@ export async function discover({adapter,config,root,address,task,task32b,history
     let cost;
     if(optimizeCost){
       const nonce=await (feeNonce??=api.rpc.system.accountNextIndex(address));
-      const tip=inferencePriorityTip(config.maximumTotalCostRaw);
-      const fee=await estimateFee(api,address,nonce.toString(),signed,identity,escrow,tip)+tip;
+      const fallbackTip=inferencePriorityTip(config.maximumTotalCostRaw);
+      let tip=fallbackTip===0n?0n:await (priorityTarget??=readOpeningPriorityTip(api,head,block));
+      let networkFee=await estimateFee(api,address,nonce.toString(),signed,identity,escrow,tip);
+      const tipRoom=BigInt(config.maximumTotalCostRaw)-escrow-networkFee;
+      if(tipRoom<0n)throw Error('OPENING_COST_TOO_HIGH');
+      if(tip>tipRoom){tip=tipRoom;networkFee=await estimateFee(api,address,nonce.toString(),signed,identity,escrow,tip);}
+      const fee=networkFee+tip;
       const total=escrow+fee;
       if(total>BigInt(config.maximumTotalCostRaw))throw Error('OPENING_COST_TOO_HIGH');
       const stats=delivery.get(row.miner+'|'+row.model);

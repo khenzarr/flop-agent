@@ -17,7 +17,7 @@ function fixture(items,{limit=100}={}){
  at.query={computeChannel:{usedOfferNonces:async miner=>({isSome:byMiner.get(miner).used===true||(byMiner.get(miner).usedAfterProof===true&&counters.proofs.includes(miner))})}};
  const api={at:async()=>at,query:{computeChannel:{usedOfferNonces:async miner=>({
   isSome:byMiner.get(miner).usedAtBest===true||(await at.query.computeChannel.usedOfferNonces(miner)).isSome,
- })}},genesisHash:{toU8a:()=>bytes},rpc:{system:{accountNextIndex:async()=>codec(0)},chain:{getFinalizedHead:async()=>head,getBlockHash:async()=>best,getHeader:async()=>({number:codec(100)})}},disconnect:async()=>{counters.disconnect++;}};
+ })}},genesisHash:{toU8a:()=>bytes},rpc:{system:{accountNextIndex:async()=>codec(0)},chain:{getFinalizedHead:async()=>head,getBlockHash:async()=>best,getBlock:async()=>({block:{extrinsics:[]}}),getHeader:async()=>({number:codec(100)})}},disconnect:async()=>{counters.disconnect++;}};
  const adapter={connection:async()=>({api,view:{head,at,block:100n},sdk:{readMinerCapacity:async(_api,miner,blockHash)=>{
   counters.capacities.push(miner);
   const item=byMiner.get(miner);
@@ -176,4 +176,26 @@ test('total-cost routing rejects expensive fees and ranks viable quotes by combi
  assert.equal(chosen.estimatedTotalCostRaw,'400');
  assert.equal(chosen.selection.strategy,'highest-estimated-gn-per-total-cost');
  assert.ok(h.emit.some(e=>e.reason==='OPENING_COST_TOO_HIGH'));
+});
+
+test('capped discovery uses observed included opening tips instead of a fixed tiny tip',async()=>{
+ const h=fixture([{minimum:500000000000000000n}]);
+ h.config.opening='offer';h.config.maximumTotalCostRaw='2000000000000000000';
+ h.dependencies.estimateOpeningFee=async()=>1000000000000000000n;
+ h.api.rpc.chain.getBlock=async()=>({block:{extrinsics:[100000000000000000n,150000000000000000n,200000000000000000n,250000000000000000n].map(tip=>({
+  isSigned:true,method:{section:'computeChannel',method:'openChannelWithProfiledOffer'},tip:codec(tip),
+ }))}});
+ const selected=await h.run();
+ assert.equal(selected.estimatedPriorityTipRaw,'250000000000000000');
+ assert.equal(selected.estimatedOpeningFeeRaw,'1250000000000000000');
+ assert.equal(selected.estimatedTotalCostRaw,'1800000000000000000');
+});
+test('an observed market tip is reduced to the exact remaining total budget',async()=>{
+ const h=fixture([{minimum:500000000000000000n}]);
+ h.config.opening='offer';h.config.maximumTotalCostRaw='2000000000000000000';
+ h.dependencies.estimateOpeningFee=async()=>1200000000000000000n;
+ h.api.rpc.chain.getBlock=async()=>({block:{extrinsics:[{isSigned:true,method:{section:'computeChannel',method:'openChannelWithOffer'},tip:codec(400000000000000000n)}]}});
+ const selected=await h.run();
+ assert.equal(selected.estimatedPriorityTipRaw,'250000000000000000');
+ assert.equal(selected.estimatedTotalCostRaw,'2000000000000000000');
 });

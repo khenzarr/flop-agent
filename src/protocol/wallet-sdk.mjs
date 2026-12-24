@@ -223,9 +223,10 @@ export class WalletSdkAdapter {
     for (const name of ['saveIntent', 'beforeWrite', 'signPayload', 'saveVerified']) if (typeof hooks?.[name] !== 'function') throw fail('WALLET_HOOK_REQUIRED');
     if (!decimal.test(draft.maxCostRaw ?? '') || !decimal.test(draft.maxFeeRaw ?? '')
       || BigInt(draft.maxCostRaw) <= 0n
+      || (draft.priorityTipRaw!==undefined&&!decimal.test(draft.priorityTipRaw))
       || typeof draft.prompt !== 'string' || Buffer.byteLength(draft.prompt) > 128 * 1024) throw fail('WALLET_DRAFT_INVALID');
     const { sdk, api } = await this.connection();
-    const priorityTip=inferencePriorityTip(draft.totalCostLimitRaw);
+    const priorityTip=inferencePriorityTip(draft.totalCostLimitRaw,draft.priorityTipRaw);
     let intent; let plan; let claim; let verifiedReceipt; let observation; let approved = false; let disposed = false; let executionStarted = false;
     let gateResolve; let gateReject; let readyResolve; let readyReject;
     const gate = new Promise((resolve, reject) => { gateResolve = resolve; gateReject = reject; });
