@@ -3,7 +3,7 @@ const origin='https://faucet.flop.network',path='/v1/testnet/agent-claims';
 const receiptOK=x=>typeof x==='string'&&x.length>0&&x.length<=8192&&!/[\x00-\x20\x7f]/.test(x);
 export async function claimAsyncAgentFunds(address,config){
  const fetcher=config.fetcher??fetch;
- const request=async(url,options={})=>{const response=await fetcher(url,{...options,redirect:'error',signal:config.signal?AbortSignal.any([config.signal,AbortSignal.timeout(config.timeout??30000)]):AbortSignal.timeout(config.timeout??30000)});const text=await response.text();if(Buffer.byteLength(text)>65536)throw Error('FAUCET_RESPONSE_INVALID');return {response,body:JSON.parse(text)};};
+ const request=async(url,options={})=>{const response=await fetcher(url,{...options,redirect:'error',signal:config.signal?AbortSignal.any([config.signal,AbortSignal.timeout(config.timeout??30000)]):AbortSignal.timeout(config.timeout??30000)});const text=await response.text();if(Buffer.byteLength(text)>65536)throw Error('FAUCET_RESPONSE_INVALID');let body;try{body=JSON.parse(text);}catch{if(response.ok)throw Error('FAUCET_RESPONSE_INVALID');body={reason:response.status>=500?'service_unavailable':'invalid_response'};}return {response,body};};
  try{
   let response,body;
   if(receiptOK(config.receipt))({response,body}=await request(origin+path+'/status',{headers:{Authorization:'Bearer '+config.receipt}}));
