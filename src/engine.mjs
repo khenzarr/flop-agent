@@ -173,7 +173,7 @@ export async function runAgent({root,config,wallet,dryRun=false,once=false,emit=
        if((minimum*110n+99n)/100n!==BigInt(candidate.escrowRaw))throw Error('MINIMUM_CHANGED_RESELECT');
        const head=await lease.api.rpc.chain.getFinalizedHead(),header=await lease.api.rpc.chain.getHeader(head);
        const block=BigInt(header.number.toString());
-       if(block>=BigInt(candidate.offerExpiry))throw Error('OFFER_EXPIRED_RESELECT');
+       if(block+64n>=BigInt(candidate.offerExpiry))throw Error('OFFER_EXPIRED_RESELECT');
        if(candidate.workloadGnUpperBound!==undefined){
         const at=await lease.api.at(head);
         const calibration=await benchmarkCalibration(at,candidate.miner,block);

@@ -61,6 +61,10 @@ The configured directory nominates miners; signed terms, current capacity and en
 
 Do not start another faucet process with the same state file: the two independent lanes share one `AutoFaucet` queue and one unlocked wallet. Neither reconciliation nor an uncertain job may sign a replacement inference payment.
 
+Cooperative close follows the SDK retirement policy: an explicit HTTP 503, or a 409 stating that retirement changed or is already in progress, permits redelivery of the identical signed claim. Each retry waits five seconds and rechecks the finalized channel; it stops when the channel closes, expires or the ten-minute retirement retry window ends. A changed claim, other HTTP refusal or ambiguous network failure does not authorize redelivery. This path signs no new wallet transaction and keeps the original session alive independently of new purchases. Only exact finalized settlement events mark payment complete.
+
+Signed offers must remain unexpired for the 64-block mortal inclusion window. Discovery, the final task check and the signing adapter reject shorter-lived offers before broadcasting. This avoids paying an inclusion fee for an offer that was valid at selection but expires in the pool. The same transaction is never refreshed or replayed.
+
 ### RPC stability
 
 Continuous mode uses one HTTP API with `https://flop-testnet-rpc.publicnode.com` and the official `https://testnet.flop.network/` as verified read endpoints. Every endpoint must return the pinned Testnet genesis before use. Rate-limited endpoints receive a cooldown; only read calls may fail over. Session signing still checks runtime compatibility, current finalized timestamp, identity and nonce.

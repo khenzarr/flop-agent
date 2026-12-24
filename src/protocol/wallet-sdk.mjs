@@ -1,6 +1,7 @@
 // Derived from the independently verified BLACKBOX Testnet adapter; standalone copy.
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createMinerFetch } from './wallet-network.mjs';
 import { TESTNET_GENESIS, inferencePriorityTip } from './constants.mjs';
 import {assertMinerCapacity,offerNonceUsedAtBest,submitSignedHttp} from './rpc.mjs';
@@ -31,6 +32,34 @@ const numberString = value => BigInt(value.toString()).toString();
 const sameBytes = (a, b) => hex(a) === hex(b);
 // The application adds no timer around RPC reads; provider errors and explicit disposal still propagate.
 const waitRead = operation => operation;
+
+// Match the SDK LongSession retirement policy. Only an explicit temporary
+// refusal permits another delivery of the identical cooperative claim.
+export async function deliverCooperativeClose({send, snapshot, saveRetry, signal, now=Date.now, pause=()=>delay(5000,undefined,{signal})}) {
+  const started=now();
+  for(let attempt=1;;attempt++) {
+    try { return await send(); }
+    catch(error) {
+      if(error?.closeRetryable!==true || now()-started>=600000 || signal?.aborted)throw error;
+      await saveRetry?.(attempt);
+      await pause();
+      const {block,channel}=await snapshot();
+      if(channel?.state==='Closed')return {closedAtSnapshot:true};
+      if(!channel || channel.state!=='Open' || block>channel.openedAt+channel.maxDuration)throw error;
+    }
+  }
+}
+
+async function closeMayRetry(response) {
+  if(response.status===503)return true;
+  if(response.status!==409 || !response.body)return false;
+  const reader=response.body.getReader();let total=0;const chunks=[];
+  try {
+    for(;;){const {done,value}=await reader.read();if(done)break;total+=value.byteLength;if(total>1024)return false;chunks.push(Buffer.from(value));}
+    return /channel changed during retirement|channel close is in progress/.test(Buffer.concat(chunks).toString('utf8'));
+  } catch {return false;}
+  finally {try{await reader.cancel();}catch{}reader.releaseLock();}
+}
 
 // The SDK's one retryable open refusal means the worker has not seen the
 // finalized channel yet. Read only this small fixed response; never retain it.
@@ -243,17 +272,22 @@ export class WalletSdkAdapter {
     };
     const oneShot = async (kind, data) => { assertActive(); await hooks.beforeWrite(kind, data); assertActive(); };
     let rawFetch; let openAttempt = 0; let openBodyHash; let retryOpen = false;
+    let closeAttempt=0,closeBodyHash,retryClose=false;
     const safeFetch = async (input, options = {}) => {
       assertActive(); const url = new URL(input); const method = (options.method ?? 'GET').toUpperCase();
       if (method === 'POST') {
         const bodyHash = sha(options.body ?? '');
         const openRetry = url.pathname === '/session/open' && retryOpen && bodyHash === openBodyHash;
-        if (posts.has(url.pathname) && !openRetry) throw fail('WALLET_MINER_POST_ALREADY_ATTEMPTED');
+        const closeRetry=url.pathname==='/session/close'&&retryClose&&bodyHash===closeBodyHash;
+        if (posts.has(url.pathname) && !openRetry && !closeRetry) throw fail('WALLET_MINER_POST_ALREADY_ATTEMPTED');
         if (!['/session/open', '/session/turn', '/session/ack', '/session/checkpoint', '/session/close'].includes(url.pathname)) throw fail('WALLET_MINER_PATH_REFUSED');
         retryOpen = false;
+        retryClose = false;
         posts.add(url.pathname);
         if (url.pathname === '/session/open') { openAttempt++; openBodyHash ??= bodyHash; }
+        if (url.pathname === '/session/close') {closeAttempt++;closeBodyHash??=bodyHash;}
         await oneShot('miner-post', { path: url.pathname, bodySha256: bodyHash,
+          ...(url.pathname==='/session/close'?{attempt:closeAttempt,...(closeRetry?{retryReason:'MINER_CLOSE_NOT_READY'}:{})}:{}),
           ...(url.pathname === '/session/open' ? { attempt: openAttempt, ...(openRetry ? { retryReason: 'CHANNEL_NOT_VISIBLE' } : {}) } : {}) });
       } else if (method !== 'GET' || url.pathname !== '/session/info') throw fail('WALLET_MINER_PATH_REFUSED');
       try {
@@ -265,8 +299,9 @@ export class WalletSdkAdapter {
           if (url.pathname === '/session/open' && await channelNotVisible(response)) {
             retryOpen = true; throw fail('WALLET_MINER_CHANNEL_NOT_VISIBLE');
           }
+          if(url.pathname==='/session/close')retryClose=await closeMayRetry(response);
           try { await response.body?.cancel(); } catch { /* Response cleanup must not obscure the bounded HTTP failure. */ }
-          throw Object.assign(fail('WALLET_MINER_HTTP_REFUSED'), { minerPhase: url.pathname.slice('/session/'.length), minerHttpStatus: response.status });
+          throw Object.assign(fail('WALLET_MINER_HTTP_REFUSED'), { minerPhase: url.pathname.slice('/session/'.length), minerHttpStatus: response.status,...(retryClose?{closeRetryable:true}:{}) });
         }
         return response;
       }
@@ -379,6 +414,10 @@ export class WalletSdkAdapter {
           if(BigInt(plan.escrowRaw)+latestFee>BigInt(draft.totalCostLimitRaw))throw fail('WALLET_TOTAL_COST_TOO_HIGH');
         }
         const view = await freshFinalized(api, sdk, this.now, abort.signal);
+        // The signed offer must remain valid for the entire mortal inclusion
+        // window, rather than merely being unexpired at preview time.
+        const offerExpiry=offered?BigInt(args[0].expiry.toString()):undefined;
+        if(offered&&offerExpiry<=view.block+64n)throw fail('OFFER_EXPIRED_RESELECT');
         const assertOfferUnusedAtBest = async () => {
           if (!offered) return;
           const used = await offerNonceUsedAtBest(api, miner, draft.offerNonce)
@@ -420,6 +459,7 @@ export class WalletSdkAdapter {
         const afterBest = await api.rpc.chain.getHeader();
         const afterBestBlock = BigInt(afterBest.number.toString());
         const eraDeath = typeof era.death === 'function' ? BigInt(era.death(Number(view.block))) : view.block + 64n;
+        if(offered&&offerExpiry<=eraDeath)throw fail('OFFER_EXPIRED_RESELECT');
         if (afterSigning.specVersion !== plan.specVersion || afterBestBlock >= eraDeath
           || afterBestBlock < afterSigning.block || numberString(afterNonce) !== nonce) throw fail('WALLET_APPROVAL_EXPIRED');
         // Recheck both contested resources after signing and before recording a submission.
@@ -497,18 +537,25 @@ export class WalletSdkAdapter {
         await hooks.saveVerified(verifiedReceipt, settlement); claim = settlement;
         let deliveryError;
         // The miner may finish on-chain while its HTTP response is still pending.
-        // Start delivery once, and observe finality independently without retrying it.
+        // Observe finality independently. Only explicit SDK retirement refusals
+        // permit redelivery of the identical claim; no chain transaction is replayed.
         const detached=draft.deferSettlement===true;
         if(detached)this.closeDeliveries.set(settlement.channelId,closeAbort);
-        void sdk.notifyMinerClose(draft.endpoint, settlement, {}, detached?closeAbort.signal:abort.signal, signedHeaders(settlement.channelId, key), safeFetch)
-          .then(async result=>{await hooks.saveCloseDelivery?.({status:result?'ACKNOWLEDGED':'NO_SUBMITTER',at:new Date().toISOString()});})
+        const delivery=deliverCooperativeClose({
+          send:()=>sdk.notifyMinerClose(draft.endpoint, settlement, {}, detached?closeAbort.signal:abort.signal, signedHeaders(settlement.channelId, key), safeFetch),
+          snapshot:()=>snapshot(settlement.channelId),signal:detached?closeAbort.signal:abort.signal,
+          saveRetry:attempt=>hooks.saveCloseDelivery?.({status:'RETRY_WAIT',attempt,at:new Date().toISOString()}),
+        })
+          .then(async result=>{await hooks.saveCloseDelivery?.({status:result?.closedAtSnapshot?'FINALITY_CHECK_PENDING':result?'ACKNOWLEDGED':'NO_SUBMITTER',at:new Date().toISOString()});})
           .catch(async error => { deliveryError = error; closeStartedReject(error); const diagnostic=classifyWalletFailure(error);await hooks.saveCloseDelivery?.({status:'FAILED',at:new Date().toISOString(),...diagnostic}); })
           .finally(()=>{if(detached)this.closeDeliveries.delete(settlement.channelId);}).catch(()=>{});
         if(detached){
-          await closeStarted;recoveryBlocked=true;
+          // execute() has already handed the verified response to the purchase
+          // loop. Keep this session key/API alive while retirement retries run.
+          await closeStarted;await delivery;recoveryBlocked=true;
           throw Object.assign(fail('WALLET_SETTLEMENT_PENDING'),{code:'RECONCILIATION_UNKNOWN'});
         }
-        // A failed delivery is never retried. Finality can still reveal its original outcome.
+        // Ambiguous delivery is not retried; finality can still reveal its outcome.
         let nextBlock = BigInt(fromBlock);
         for (;;) {
           assertActive();

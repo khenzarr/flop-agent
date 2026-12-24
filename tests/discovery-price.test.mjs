@@ -70,6 +70,12 @@ test('own funding account, expired terms and unavailable capacity never become c
  const selected=await h.run();assert.equal(selected.miner,h.records[3].miner);
  assert.ok(!h.counters.offers.includes(address(99)));assert.deepEqual(h.counters.proofs,[h.records[3].miner]);
 });
+
+test('an offer with less than the mortal inclusion window remaining is skipped before funding',async()=>{
+ const h=fixture([{minimum:1n,expiry:164n},{minimum:200n,expiry:200n}]);
+ const selected=await h.run();assert.equal(selected.miner,h.records[1].miner);
+ assert.deepEqual(h.counters.proofs,[h.records[1].miner]);
+});
 test('quote work is bounded to four concurrent providers, and selection scope reports the configured pool',async()=>{
  const h=fixture(Array.from({length:10},(_,i)=>({minimum:BigInt(100+i)})),{limit:7});
  const selected=await h.run();assert.equal(h.counters.offers.length,7);assert.ok(h.counters.maxActive<=4);assert.equal(selected.selection.directoryCandidates,10);assert.equal(selected.selection.pricedCandidates,7);

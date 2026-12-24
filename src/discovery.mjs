@@ -192,7 +192,7 @@ export async function discover({adapter,config,root,address,task,task32b,history
     });
     const {identity,duration}=resolved;
     const listing=await memo(terms,row.miner+'|'+identityKey,()=>readOffers({api:offerApi,indexerUrl:config.officialOffers,miner:row.miner,modelHash:identity.modelHash,precision:identity.precision,maxFlop:(1n<<128n)-1n}));
-    let pricedOffers=listing.offers.filter(s=>!s.offer.forward&&s.offer.maxDuration>=duration&&s.offer.expiry>block&&s.offer.minEscrow>0n);
+    let pricedOffers=listing.offers.filter(s=>!s.offer.forward&&s.offer.maxDuration>=duration&&s.offer.expiry>block+64n&&s.offer.minEscrow>0n);
     if(!pricedOffers.length)throw Error('NO_VERIFIED_OFFER');
     const workBound=longBenchmark ? await memo(workBounds,identityKey,()=>benchmarkWorkBound(at,identity,row.model===QWEN_32B&&task32b?task32b:task)) : undefined;
     if(workBound!==undefined){
@@ -242,7 +242,7 @@ export async function discover({adapter,config,root,address,task,task32b,history
     // A slow comparison/probe must not select a quote that has already expired.
     const latestHead=await api.rpc.chain.getFinalizedHead();
     const latestBlock=BigInt((await api.rpc.chain.getHeader(latestHead)).number.toString());
-    if(BigInt(quote.offerExpiry)<=latestBlock)throw Error('OFFER_EXPIRED');
+    if(BigInt(quote.offerExpiry)<=latestBlock+64n)throw Error('OFFER_EXPIRED');
     await assertMinerCapacity(api,sdk,quote.miner,await api.rpc.chain.getBlockHash());
     if(await offerNonceUsedAtBest(api,quote.miner,quote.offerNonce))throw Error('OFFER_NONCE_USED');
     const {identity,signed,...candidate}=quote;

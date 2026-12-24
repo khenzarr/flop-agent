@@ -5,7 +5,7 @@ import { Readable } from 'node:stream';
 import * as official from '@flop-labs/sdk';
 import * as crypto from '@polkadot/util-crypto';
 import * as util from '@polkadot/util';
-import { WalletSdkAdapter, WALLET_RPC, WALLET_SDK_VERSION } from '../src/protocol/wallet-sdk.mjs';
+import { WalletSdkAdapter, WALLET_RPC, WALLET_SDK_VERSION, deliverCooperativeClose } from '../src/protocol/wallet-sdk.mjs';
 import { TESTNET_GENESIS } from '../src/protocol/constants.mjs';
 import { randomTask } from '../src/tasks.mjs';
 import { classifyWalletFailure } from '../src/protocol/errors.mjs';
@@ -50,9 +50,9 @@ function fixturePair(seed) {
     sign: payload => `0x${Buffer.from([1, ...crypto.sr25519Sign(payload, pair)]).toString('hex')}` };
 }
 
-function protocolHarness({ expectedTip=0n,walletFree=10000n,prompt = 'A synthetic public task.', maxTokens = 700, offered = false, corruptReceipt = false, postFailure, malformedOpen = false, pendingAck = false, wireTurnDelayMs,
+function protocolHarness({ offerExpiry=1000n,expectedTip=0n,walletFree=10000n,prompt = 'A synthetic public task.', maxTokens = 700, offered = false, corruptReceipt = false, postFailure, malformedOpen = false, pendingAck = false, wireTurnDelayMs,
   visibilityFailures = 0, openFailureBody, openAttemptsChanged, wireDelayPhase, wireDelayMs,
-  holdCloseResponse = false, expiredDuringTurn = false, closeExpires = false, closeReadFailure = false, closeReportedTxHash = settleHash, usedOfferNonce=false,usedAtBest,capacityAtBest,holdSettlementSnapshot=false,reuseConnection = false, rawSigning = false } = {}) {
+  closeRefusals=[],holdCloseResponse = false, expiredDuringTurn = false, closeExpires = false, closeReadFailure = false, closeReportedTxHash = settleHash, usedOfferNonce=false,usedAtBest,capacityAtBest,holdSettlementSnapshot=false,reuseConnection = false, rawSigning = false } = {}) {
   const funding = fixturePair(71); const miner = fixturePair(72);
   const enclave = cc.SessionKey.fromSeed(new Uint8Array(32).fill(73));
   const identity = { requestedSlug: 'fixture/model', registryModel: 'Fixture', registryVersion: '1',
@@ -119,7 +119,7 @@ function protocolHarness({ expectedTip=0n,walletFree=10000n,prompt = 'A syntheti
     } } },
     disconnect: async () => { counts.disconnects++; },
   };
-  const offer = {miner:miner.address,modelHash:identity.modelHash,precision:identity.precision,enclaveKey:enclave.publicKey,minEscrow:2000n,maxTurns:1,maxDuration:1200n,reattestEvery:1,capacityHint:10000n,expiry:1000n,nonce:9n};
+  const offer = {miner:miner.address,modelHash:identity.modelHash,precision:identity.precision,enclaveKey:enclave.publicKey,minEscrow:2000n,maxTurns:1,maxDuration:1200n,reattestEvery:1,capacityHint:10000n,expiry:offerExpiry,nonce:9n};
   const offerSignature = raw(miner.sign(cc.sessionOfferMessage(raw(TESTNET_GENESIS),offer)));
   if(offered){
     const force = api.tx.computeChannel.forceOpen;
@@ -181,7 +181,7 @@ function protocolHarness({ expectedTip=0n,walletFree=10000n,prompt = 'A syntheti
     }
     assert.equal(method, 'POST');
     const previousOpens = counts.posts.filter(value => value === '/session/open').length;
-    assert.ok(!counts.posts.includes(path) || (path === '/session/open' && visibilityFailures > 0), 'paid turns and other miner POSTs are one-shot');
+    assert.ok(!counts.posts.includes(path) || (path === '/session/open' && visibilityFailures > 0) || (path==='/session/close'&&closeRefusals.length>0), 'only explicit visibility or retirement refusals permit the identical request again');
     counts.posts.push(path); counts.timeline.push(path);
     const body = JSON.parse(request.body);
     assert.equal(body.channelId, privateIntent.channelId);
@@ -231,6 +231,8 @@ function protocolHarness({ expectedTip=0n,walletFree=10000n,prompt = 'A syntheti
       return json({ ok: true });
     }
     if (path === '/session/close') {
+      const refusal=closeRefusals[counts.posts.filter(path=>path==='/session/close').length-1];
+      if(refusal)return new Response(refusal===409?'channel close is in progress':'not ready',{status:refusal});
       assert.equal(body.payable, '2000'); assert.equal(body.finalRoot, hex(host.finalRoot()));
       assert.equal(body.aggregateGn, host.aggregateGn().toString());
       assert.equal(host.verifyCooperativeReceipt(raw(body.agentReceiptSig), BigInt(body.payable)), true);
@@ -285,6 +287,49 @@ function protocolHarness({ expectedTip=0n,walletFree=10000n,prompt = 'A syntheti
     prompt, maxCostRaw: '2000', maxFeeRaw: '100', ...(offered?{opening:'offer',offerSignature:hex(offerSignature),offerNonce:'9',indexerUrl:'https://fixture-indexer.example'}:{}) };
   return { adapter, hooks, draft, counts, whenTurnStarted, waitForDelayedRequest, getIntent: () => privateIntent };
 }
+
+for(const status of [503,409])test(`a temporary close ${status} redelivers the exact claim without buying another inference`,{timeout:15000},async t=>{
+ const h=protocolHarness({offered:true,closeRefusals:[status]});
+ const p=await h.adapter.prepare(h.draft,h.hooks);t.after(()=>p.dispose());
+ const result=await p.execute();
+ assert.equal(result.settlementVerification,'FINALIZED_EXACT');
+ const writes=h.counts.writes.filter(e=>e.kind==='miner-post'&&e.path==='/session/close');
+ assert.equal(writes.length,2);assert.equal(writes[0].bodySha256,writes[1].bodySha256);
+ assert.equal(writes[1].retryReason,'MINER_CLOSE_NOT_READY');
+ assert.equal(h.counts.signatures,1);assert.equal(h.counts.broadcasts,1);
+});
+
+test('a signed offer expiring inside the mortal inclusion window reselects without a wallet signature or fee',async t=>{
+ const h=protocolHarness({offered:true,offerExpiry:164n});const p=await h.adapter.prepare(h.draft,h.hooks);t.after(()=>p.dispose());
+ await assert.rejects(p.execute(),error=>classifyWalletFailure(error).code==='OFFER_EXPIRED_RESELECT');
+ assert.equal(h.counts.signatures,0);assert.equal(h.counts.broadcasts,0);
+});
+
+test('a temporary close refusal is not resent after a finalized closed or expired channel',async()=>{
+ for(const channel of [{state:'Closed'},{state:'Open',openedAt:1n,maxDuration:2n}]){
+  let sends=0;const error=Object.assign(Error('temporary'),{closeRetryable:true});
+  const pending=deliverCooperativeClose({send:async()=>{sends++;throw error;},snapshot:async()=>({block:5n,channel}),pause:async()=>{}});
+  if(channel.state==='Closed')assert.deepEqual(await pending,{closedAtSnapshot:true});else await assert.rejects(pending,e=>e===error);
+  assert.equal(sends,1);
+ }
+});
+
+test('an ambiguous close delivery is never retried',async()=>{
+ let sends=0;const error=Error('connection lost');
+ await assert.rejects(deliverCooperativeClose({send:async()=>{sends++;throw error;},snapshot:async()=>assert.fail('must not authorize a retry'),pause:async()=>{}}),e=>e===error);
+ assert.equal(sends,1);
+});
+
+test('continuous handoff keeps its session key alive across a temporary close refusal', {timeout:15000}, async t=>{
+ const h=protocolHarness({offered:true,closeRefusals:[503]});h.draft.deferSettlement=true;
+ const p=await h.adapter.prepare(h.draft,h.hooks);t.after(()=>h.adapter.closeConnection());
+ assert.equal((await p.execute()).settlementVerification,'PENDING');await p.dispose();
+ for(let i=0;i<100&&!h.counts.posts.includes('/session/close');i++)await new Promise(r=>setImmediate(r));
+ assert.equal(h.adapter.backgroundSessions.size,1);
+ await new Promise(r=>setTimeout(r,5500));
+ assert.equal(h.counts.posts.filter(path=>path==='/session/close').length,2);
+ assert.equal(h.counts.broadcasts,1);assert.equal(h.counts.signatures,1);
+});
 
 test('an unaccepted open waits for miner chain visibility using the same body and fresh auth without replaying funding or inference', { timeout: 15000 }, async t => {
   const h = protocolHarness({ visibilityFailures: 1 });
