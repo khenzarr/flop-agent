@@ -50,7 +50,7 @@ After one bootstrap payment has exact finalized settlement, the runner waits for
 
 If the starter escrow fits but the opening fee does not, the runner records `WAITING_FEES` and rechecks pricing without signing or requesting refill before the first paid job. The starter grant is not guaranteed to cover escrow plus current chain fees.
 
-Runtime compatibility: the deployed SDK is pinned to 0.16.0 for Testnet runtime 1014049 (1014048 remains unsupported). After network upgrades, check the official SDK release and run the protocol suite before replacing the dependency; never bypass the runtime check. An expired zero-output starter stays UNKNOWN until an exact finalized timeout refund is verified. A refund releases the local bootstrap hold but does not count as settled inference for faucet refill.
+Runtime compatibility: the deployed SDK is pinned to 0.19.0 and admits Testnet runtime 1014058 (1014048 remains unsupported). After network upgrades, check the official SDK release and run the protocol suite before replacing the dependency; never bypass the runtime check. An expired zero-output starter stays UNKNOWN until an exact finalized timeout refund is verified. A refund releases the local bootstrap hold but does not count as settled inference for faucet refill.
 
 
 ### Continuous operation

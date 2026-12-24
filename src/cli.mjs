@@ -5,7 +5,7 @@ import {fileURLToPath} from 'node:url';
 import {tmpdir} from 'node:os';
 import {encodeAddress} from '@polkadot/util-crypto';
 import {loadWallet,readWalletAddress} from './credentials.mjs';
-import {WalletSdkAdapter} from './protocol/wallet-sdk.mjs';
+import {WalletSdkAdapter,WALLET_SDK_VERSION} from './protocol/wallet-sdk.mjs';
 import {discover} from './discovery.mjs';
 import {runAgent,executeRecorded,validateConfig,formatFlop} from './engine.mjs';
 import {Store,json} from './store.mjs';
@@ -37,7 +37,7 @@ async function main(){
  }
  if(command==='doctor'){
   let did=false;try{await access(resolve(root,'.local/vault/did-key.dpapi'));did=true;}catch{}
-  const imported=await address();emit({event:'installation',node:process.versions.node,sdk:'0.17.2',walletImported:Boolean(imported),didStored:did,didRequiredForCompute:false,totalBudgetFlop:null,minimumMultiplierPercent:110,taskMode:config.tasks.mode,airdrop:'UNVERIFIED'});
+  const imported=await address();emit({event:'installation',node:process.versions.node,sdk:WALLET_SDK_VERSION,walletImported:Boolean(imported),didStored:did,didRequiredForCompute:false,totalBudgetFlop:null,minimumMultiplierPercent:110,taskMode:config.tasks.mode,airdrop:'UNVERIFIED'});
   const adapter=createAdapter();try{const account=await adapter.account(imported??encodeAddress(new Uint8Array(32),42));emit({event:'network-verified',genesis:account.genesisHash,block:account.finalizedBlock,...(imported?{spendableFlop:formatFlop(account.spendableRaw)}:{}),writes:0});}finally{await adapter.closeConnection();}return;
  }
  if(!['run','dry-run','discover'].includes(command))throw Error('UNKNOWN_COMMAND');

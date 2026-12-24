@@ -131,9 +131,16 @@ export class AutoFaucet {
   if(!cooldown||!positiveWhole(lane?.grantFlop)||!positiveWhole(lane?.refillFlop)||!positiveWhole(lane?.rolling24HourCapFlop))return wait('FAUCET_LIMITS_INVALID');
   account.cooldownSeconds=cooldown;
   this.policy={refillRaw:(BigInt(lane.refillFlop)*10n**18n).toString(),cooldownSeconds:cooldown};
-  if(limits.signingHeld===true||limits.faucet?.status!=='open'||limits.faucet?.funded===false||limits.claimService?.indexerReady===false)return wait('FAUCET_UNAVAILABLE');
-  const shared=limits.faucet?.dailyCap;
-  if(shared&&String(shared.remainingFlop)==='0')return wait('FAUCET_SHARED_CAP',Math.max(now+interval,time(shared.nextFreeAt)??0));
+  const savedClaim=account.active;
+  const pollReceipt=savedClaim&&['SUBMITTING','UNKNOWN','ACCEPTED_PENDING'].includes(savedClaim.status)
+   &&typeof savedClaim.receipt==='string'&&savedClaim.receipt.length>0&&savedClaim.receipt.length<=8192
+   &&!/[\x00-\x20\x7f]/.test(savedClaim.receipt);
+  if(!pollReceipt){
+   if(limits.signingHeld===true)return wait('FAUCET_SIGNING_HELD');
+   if(limits.faucet?.status!=='open'||limits.faucet?.funded===false||limits.claimService?.indexerReady===false)return wait('FAUCET_UNAVAILABLE');
+   const shared=limits.faucet?.dailyCap;
+   if(shared&&String(shared.remainingFlop)==='0')return wait('FAUCET_SHARED_CAP',Math.max(now+interval,time(shared.nextFreeAt)??0));
+  }
   let active=account.active;
   const unresolved=active&&['PREPARED','SUBMITTING','UNKNOWN','ACCEPTED_PENDING'].includes(active.status);
   if(!unresolved){

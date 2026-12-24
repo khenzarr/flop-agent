@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@flop-labs/sdk':
-        specifier: 0.17.2
-        version: 0.17.2(@polkadot/x-randomvalues@14.0.3(@polkadot/util@14.0.3)(@polkadot/wasm-util@7.5.4(@polkadot/util@14.0.3)))
+        specifier: 0.19.0
+        version: 0.19.0(@polkadot/x-randomvalues@14.0.3(@polkadot/util@14.0.3)(@polkadot/wasm-util@7.5.4(@polkadot/util@14.0.3)))
       '@polkadot/api':
         specifier: 17.0.2
         version: 17.0.2
@@ -34,8 +34,8 @@ packages:
     resolution: {integrity: sha512-wMr5Jbx/5dCzuFNMjsIlxRxEoMw6Xnp6OTWqOJE4yLsK9Zbe8diHxDsh4I0yLKCe2lqPO5HGJWPDrYZW/Ps3rw==}
     engines: {node: '>=22.0.0'}
 
-  '@flop-labs/sdk@0.17.2':
-    resolution: {integrity: sha512-9gj04Puno1U2tXsnspYk2kCngNyYQ/HR6Rqs8ce849uT9jdwrQf3Yl2ps3q3onAcxFBBMfuo8FYYIgBndosx3g==}
+  '@flop-labs/sdk@0.19.0':
+    resolution: {integrity: sha512-n88TPcZDymlGVDYJj91eyDwV2EOb2Wj9/Y7dBw7kw0qckR7we+yOlByh83PijCl7dpuIcjAC+j5OidCUhco4rA==}
     hasBin: true
     peerDependencies:
       '@polkadot/extension-dapp': '*'
@@ -760,7 +760,7 @@ snapshots:
 
   '@flop-labs/contracts@0.2.0': {}
 
-  '@flop-labs/sdk@0.17.2(@polkadot/x-randomvalues@14.0.3(@polkadot/util@14.0.3)(@polkadot/wasm-util@7.5.4(@polkadot/util@14.0.3)))':
+  '@flop-labs/sdk@0.19.0(@polkadot/x-randomvalues@14.0.3(@polkadot/util@14.0.3)(@polkadot/wasm-util@7.5.4(@polkadot/util@14.0.3)))':
     dependencies:
       '@flop-labs/client': 0.3.0
       '@noble/curves': 2.4.0

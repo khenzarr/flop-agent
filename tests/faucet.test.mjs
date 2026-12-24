@@ -206,10 +206,14 @@ test('spend-based rollover rechecks eligibility without imposing a fresh 24 hour
  h.options.claim=async(a,c)=>{h.counts.claim++;await c.sign(new TextEncoder().encode(d10AgentClaimMessage(a,c.nonce)));return {success:true,outcome:'accepted',transferStatus:'finalized',txHash:'0x'+'44'.repeat(32)};};
  const args={wallet:h.wallet,adapter:h.adapter,requiredRaw:'0',claimWhenEligible:true};await new AutoFaucet(h.options).ensureFunds(args);h.advance(301000);await new AutoFaucet(h.options).ensureFunds(args);assert.equal(h.counts.claim,2);
 });
-test('async receipt survives restart and is polled privately without a second signature or POST',async t=>{
+test('pending receipt is reconciled during a signing hold and exhausted grant cap without another signature or POST',async t=>{
  const h=await fixture(t);delete h.options.claim;let posts=0,polls=0;
  h.options.fetcher=async(url,req={})=>{
-  if(url.endsWith('/limits'))return new Response(JSON.stringify(limits()));
+  if(url.endsWith('/limits')){
+   const policy=limits();
+   if(posts){policy.signingHeld=true;policy.faucet.dailyCap={remainingFlop:'0'};}
+   return new Response(JSON.stringify(policy));
+  }
   if(url.endsWith('/chain'))return new Response(JSON.stringify({network:'testnet',genesisHash:D10_FAUCET_GENESIS_HASH,asyncClaims:true}));
   if(url.endsWith('/status')){polls++;assert.equal(req.headers.Authorization,'Bearer fixture-private-receipt');assert.ok(!url.includes('fixture-private-receipt'));h.setBalance(100n);return new Response(JSON.stringify({success:true,status:'finalized',amount:10,txHash:'0x'+'44'.repeat(32)}));}
   posts++;assert.equal(JSON.parse(req.body).async,true);return new Response(JSON.stringify({status:'pending',receipt:'fixture-private-receipt'}),{status:202,headers:{'Retry-After':'30'}});

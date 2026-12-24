@@ -6,7 +6,7 @@ A standalone Windows agent that discovers serving miners, runs test tasks and re
 
 ![FLOP Agent workflow: discover, verify, price, run and record](docs/images/workflow.svg)
 
-> Current scope: Windows PowerShell 5.1/7, Node.js 22+, SDK 0.17.2 and a dedicated Linux VPS service. Signed-offer sessions and exact finalized settlement have been verified on Testnet. Miner availability and faucet acceptance remain external dependencies.
+> Current scope: Windows PowerShell 5.1/7, Node.js 22+, SDK 0.19.0 and a dedicated Linux VPS service. Signed-offer sessions and exact finalized settlement have been verified on Testnet. Miner availability and faucet acceptance remain external dependencies.
 
 ## What it does
 
@@ -120,7 +120,7 @@ Discovery can POST an unfunded random challenge to /session/info-proof. That is 
 
 Automatic faucet refill is enabled in config.json. An empty wallet requests its starter before miner discovery. Later, unsigned preparation identifies the exact escrow plus estimated chain fee required; frozen funds and the account reserve are already excluded. Funding waits are retried directly, without another miner scan. Saved waits are tied to the paying account and resumed after restart.
 
-The agent checks the official faucet identity and live limits, then signs the supported agent claim locally. It persists the nonce and exact signature before transmission. An unknown or pending reply is checked using the same request identity; it never allocates a fresh claim just because a response was lost.
+The agent checks the official faucet identity and live limits, then signs the supported agent claim locally. It persists the nonce and exact signature before transmission. An unknown or pending reply is checked using the same request identity. A saved asynchronous receipt is polled through its status endpoint even while the faucet pauses new grants. New claims resume when the official service reports availability.
 
 On 2 December 2026 the official agent lane reported a 1 test FLOP first grant, 10 FLOP refills, a 10 FLOP rolling-24-hour account cap, a 24-hour cooldown, and a previous-inference-spend requirement. These are service rules, not an application spending cap. Live limits and server Retry-After/next-eligible hints take priority.
 
@@ -293,7 +293,7 @@ A fresh endpoint challenge binds pinned genesis, miner account, signed-offer enc
 
 Community URLs are **not miner-signed endpoint advertisements**. The offer-key proof demonstrates enclave-key control at the reached URL.
 
-The official SDK exposes `onPrepared` for force-open sessions. This adapter also journals the exact inspected signed-offer call before signing or broadcasting it. Continuous mode opens the inspected offer contract and checks its signature and nonce again before submission. There is no silent opening-mode fallback. Internal imports are pinned to SDK 0.17.2 and protocol-tested, including Testnet runtime 1014057.
+The official SDK exposes `onPrepared` for force-open sessions. This adapter also journals the exact inspected signed-offer call before signing or broadcasting it. Continuous mode opens the inspected offer contract and checks its signature and nonce again before submission. There is no silent opening-mode fallback. Internal imports are pinned to SDK 0.19.0 and protocol-tested, including Testnet runtime 1014058. Install dependencies from the committed lockfile when updating the agent.
 
 Protocol/transport were derived from the separately tested BLACKBOX integration and copied here. There are no runtime imports from the old checkout.
 
